@@ -7,8 +7,9 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.provider.Settings
-import android.widget.Toast
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -44,6 +45,26 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import androidx.mediarouter.app.MediaRouteButton
+import com.google.android.gms.cast.CastMediaControlIntent
+import com.google.android.gms.cast.MediaInfo
+import com.google.android.gms.cast.MediaLoadRequestData
+import com.google.android.gms.cast.MediaMetadata
+import com.google.android.gms.cast.MediaSeekOptions
+import com.google.android.gms.cast.framework.CastButtonFactory
+import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastOptions
+import com.google.android.gms.cast.framework.CastSession
+import com.google.android.gms.cast.framework.OptionsProvider
+import com.google.android.gms.cast.framework.SessionProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -54,6 +75,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 4", listOf("Transmissão para a TV pelo próprio app (Chromecast)", "Miniatura com uma cena do episódio"), listOf("Capa dos episódios", "Botão de espelhar a tela")),
     Rel("Versão 3", listOf("Séries com temporadas em pastas", "Transmitir para a TV (espelhar a tela)", "Aba Novidades"), listOf("Aba Secretas (senha e digital)")),
     Rel("Versão 2", listOf("Capas e descrição", "Legenda .srt", "Player em tela cheia com ±10 s", "Ícone do app"), listOf()),
     Rel("Versão 1", listOf("Filmes e séries do cartão SD e da memória interna", "Aba Secretas com senha e digital", "Player que lembra onde você parou"), listOf())
@@ -98,13 +120,6 @@ fun nameOf(c: Context, u: Uri): String =
     (c.contentResolver.query(u, null, null, null, null)?.use {
         if (it.moveToFirst()) it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null
     } ?: u.lastPathSegment ?: "Vídeo").substringBeforeLast('.')
-
-// Espelha a tela do celular na TV (Smart View / Transmitir tela)
-fun castScreen(c: Context) {
-    runCatching { c.startActivity(Intent(Settings.ACTION_CAST_SETTINGS)) }.onFailure {
-        Toast.makeText(c, "Abra o Smart View (Transmitir) no painel rápido do celular", Toast.LENGTH_LONG).show()
-    }
-}
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(b: Bundle?) {
@@ -242,7 +257,7 @@ fun App(store: Store, act: FragmentActivity) {
 }
 
 @Composable
-fun Cover(uri: String, mod: Modifier) {
+fun Cover(uri: String, mod: Modifier, video: String = "") {
     val ctx = LocalContext.current
     val bmp = remember(uri) {
         if (uri.isEmpty()) null else runCatching {
@@ -252,13 +267,15 @@ fun Cover(uri: String, mod: Modifier) {
         }.getOrNull()
     }
     if (bmp != null) Image(bmp, null, mod, contentScale = ContentScale.Crop)
+    else if (video.isNotEmpty()) Thumb(video, mod)
     else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Text("🎬") }
 }
 
 @Composable
 fun ItemRow(x: Item, onClick: () -> Unit, onDel: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable { onClick() }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Cover(x.cover, Modifier.size(64.dp, 96.dp).clip(RoundedCornerShape(8.dp)))
+        if (x.tab == 1) Thumb(x.uri, Modifier.size(120.dp, 68.dp).clip(RoundedCornerShape(8.dp)))
+        else Cover(x.cover, Modifier.size(64.dp, 96.dp).clip(RoundedCornerShape(8.dp)), x.uri)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(x.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (x.bio.isNotEmpty()) Text(x.bio, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
@@ -346,14 +363,18 @@ fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, 
     BackHandler { onBack() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
         TextButton(onClick = onBack) { Text("← Voltar") }
-        Cover(m.cover, Modifier.fillMaxWidth().height(320.dp).clip(RoundedCornerShape(12.dp)))
+        if (m.tab == 1) Thumb(m.uri, Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(12.dp)))
+        else Cover(m.cover, Modifier.fillMaxWidth().height(320.dp).clip(RoundedCornerShape(12.dp)), m.uri)
         Spacer(Modifier.height(12.dp))
         Text(m.title, style = MaterialTheme.typography.headlineSmall)
         Text(if (m.bio.isEmpty()) "Sem descrição. Toque em Editar para escrever." else m.bio, Modifier.padding(vertical = 12.dp))
         Button(onClick = onPlay, modifier = Modifier.fillMaxWidth()) { Text("▶ Assistir") }
-        OutlinedButton(onClick = { castScreen(ctx) }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("📺 Transmitir para a TV") }
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Transmitir para a TV", Modifier.weight(1f))
+            AndroidView(factory = { c -> MediaRouteButton(c).also { b -> runCatching { CastButtonFactory.setUpMediaRouteButton(c, b) } } }, modifier = Modifier.size(48.dp))
+        }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onCover, modifier = Modifier.weight(1f)) { Text("Capa") }
+            if (m.tab == 0) OutlinedButton(onClick = onCover, modifier = Modifier.weight(1f)) { Text("Capa") }
             OutlinedButton(onClick = onSub, modifier = Modifier.weight(1f)) { Text(if (m.sub.isEmpty()) "Legenda" else "Legenda ✓") }
             OutlinedButton(onClick = { edit = true }, modifier = Modifier.weight(1f)) { Text("Editar") }
         }
@@ -377,7 +398,7 @@ fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, 
 }
 
 @Composable
-fun Player(m: Item, store: Store, act: FragmentActivity, onBack: () -> Unit) {
+fun LocalPlayer(m: Item, store: Store, act: FragmentActivity, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val exo = remember {
         ExoPlayer.Builder(ctx).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build().apply {
@@ -424,6 +445,159 @@ fun Player(m: Item, store: Store, act: FragmentActivity, onBack: () -> Unit) {
                 setControllerShowTimeoutMs(3000)
             }
         }, modifier = Modifier.fillMaxSize())
-        TextButton(onClick = { castScreen(ctx) }, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) { Text("📺") }
     }
+}
+
+@Composable
+fun Player(m: Item, store: Store, act: FragmentActivity, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val sess = remember { runCatching { CastContext.getSharedInstance(ctx).sessionManager.currentCastSession }.getOrNull() }
+    if (sess != null && sess.isConnected) CastRemote(m, store, act, sess, onBack) else LocalPlayer(m, store, act, onBack)
+}
+
+// Miniatura: uma cena do vídeo (20% do tempo), guardada em cache
+@Composable
+fun Thumb(uri: String, mod: Modifier) {
+    val ctx = LocalContext.current
+    var bmp by remember(uri) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(uri) { bmp = withContext(Dispatchers.IO) { frameOf(ctx, uri)?.asImageBitmap() } }
+    val b = bmp
+    if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop)
+    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Text("🎬") }
+}
+
+fun frameOf(c: Context, uri: String): Bitmap? {
+    val f = File(c.cacheDir, "th_${uri.hashCode()}.jpg")
+    if (f.exists()) return BitmapFactory.decodeFile(f.path)
+    return runCatching {
+        val r = MediaMetadataRetriever()
+        r.setDataSource(c, Uri.parse(uri))
+        val dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
+        val bm = r.getFrameAtTime(dur * 200, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        r.release()
+        bm?.let {
+            val sc = Bitmap.createScaledBitmap(it, 480, (480f * it.height / it.width).toInt(), true)
+            f.outputStream().use { o -> sc.compress(Bitmap.CompressFormat.JPEG, 80, o) }
+            sc
+        }
+    }.getOrNull()
+}
+
+@Composable
+fun CastRemote(m: Item, store: Store, act: FragmentActivity, sess: CastSession, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val client = sess.remoteMediaClient
+    var msg by remember { mutableStateOf("Conectando à TV…") }
+    BackHandler { onBack() }
+    LaunchedEffect(m.uri) {
+        val u = Uri.parse(m.uri)
+        val url = withContext(Dispatchers.IO) { FileServer.url(ctx, u) }
+        if (url == null || client == null) { msg = "Não consegui conectar. Confira o Wi-Fi."; return@LaunchedEffect }
+        val md = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE)
+        md.putString(MediaMetadata.KEY_TITLE, m.title)
+        val info = MediaInfo.Builder(url).setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+            .setContentType(ctx.contentResolver.getType(u) ?: "video/mp4").setMetadata(md).build()
+        client.load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).setCurrentTime(store.pos(m.uri)).build())
+        msg = "Transmitindo para ${sess.castDevice?.friendlyName ?: "a TV"}"
+    }
+    DisposableEffect(Unit) {
+        act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            runCatching { client?.let { store.setPos(m.uri, it.approximateStreamPosition) } }
+        }
+    }
+    fun seek(d: Long) {
+        client?.let { it.seek(MediaSeekOptions.Builder().setPosition(maxOf(0L, it.approximateStreamPosition + d)).build()) }
+    }
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(m.title, style = MaterialTheme.typography.headlineSmall)
+        Text(msg, Modifier.padding(vertical = 16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { seek(-10_000) }) { Text("−10 s") }
+            Button(onClick = { client?.togglePlayback() }) { Text("⏯") }
+            OutlinedButton(onClick = { seek(10_000) }) { Text("+10 s") }
+        }
+        TextButton(onClick = {
+            runCatching { CastContext.getSharedInstance(ctx).sessionManager.endCurrentSession(true) }
+            onBack()
+        }) { Text("Parar transmissão") }
+    }
+}
+
+// Servidor local: a TV busca o vídeo no celular pelo Wi-Fi (com suporte a avançar/voltar)
+object FileServer {
+    private var ss: ServerSocket? = null
+    private var cr: android.content.ContentResolver? = null
+    private var cur: Uri? = null
+
+    fun url(ctx: Context, u: Uri): String? {
+        cr = ctx.applicationContext.contentResolver
+        cur = u
+        if (ss == null) {
+            val srv = ServerSocket(0)
+            ss = srv
+            Thread {
+                while (true) {
+                    val s = runCatching { srv.accept() }.getOrNull() ?: break
+                    Thread { runCatching { handle(s) }; runCatching { s.close() } }.start()
+                }
+            }.start()
+        }
+        val ip = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+            .firstOrNull { !it.isLoopbackAddress && it is Inet4Address && it.isSiteLocalAddress }?.hostAddress ?: return null
+        return "http://$ip:${ss!!.localPort}/video"
+    }
+
+    private fun handle(s: Socket) {
+        val rd = s.getInputStream().bufferedReader()
+        val req = rd.readLine() ?: return
+        var range = ""
+        while (true) {
+            val l = rd.readLine() ?: break
+            if (l.isEmpty()) break
+            if (l.startsWith("Range:", true)) range = l.substring(6).trim()
+        }
+        val u = cur ?: return
+        val pfd = cr?.openFileDescriptor(u, "r") ?: return
+        val size = pfd.statSize
+        var start = 0L
+        var end = size - 1
+        val m = Regex("bytes=(\\d*)-(\\d*)").find(range)
+        if (m != null) {
+            val a = m.groupValues[1]
+            val b = m.groupValues[2]
+            if (a.isNotEmpty()) { start = a.toLong(); if (b.isNotEmpty()) end = minOf(b.toLong(), size - 1) }
+            else if (b.isNotEmpty()) start = maxOf(0L, size - b.toLong())
+        }
+        val len = end - start + 1
+        val type = cr?.getType(u) ?: "video/mp4"
+        val head = "HTTP/1.1 " + (if (m != null) "206 Partial Content" else "200 OK") + "\r\n" +
+            "Content-Type: $type\r\nAccept-Ranges: bytes\r\nContent-Length: $len\r\n" +
+            (if (m != null) "Content-Range: bytes $start-$end/$size\r\n" else "") +
+            "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        val out = s.getOutputStream()
+        out.write(head.toByteArray())
+        if (!req.startsWith("HEAD")) {
+            FileInputStream(pfd.fileDescriptor).use { fis ->
+                fis.channel.position(start)
+                val buf = ByteArray(65536)
+                var left = len
+                while (left > 0) {
+                    val n = fis.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    left -= n
+                }
+            }
+        }
+        out.flush()
+        pfd.close()
+    }
+}
+
+class CastOptionsProvider : OptionsProvider {
+    override fun getCastOptions(c: Context): CastOptions =
+        CastOptions.Builder().setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID).build()
+    override fun getAdditionalSessionProviders(c: Context): List<SessionProvider>? = null
 }
