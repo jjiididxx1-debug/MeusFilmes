@@ -20,6 +20,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -65,16 +68,6 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import androidx.activity.result.IntentSenderRequest
-import com.google.android.gms.auth.api.identity.AuthorizationRequest
-import com.google.android.gms.auth.api.identity.Identity
-import com.google.android.gms.common.api.Scope
-import kotlinx.coroutines.launch
-import java.net.HttpURLConnection
-import java.net.URL
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -82,12 +75,12 @@ import org.json.JSONObject
 data class Item(val uri: String, val title: String, val tab: Int, val cover: String = "", val bio: String = "", val sub: String = "", val show: String = "", val season: String = "")
 data class Show(val name: String, val cover: String = "", val bio: String = "", val seasons: List<String> = emptyList())
 data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
-data class Yt(val id: String, val title: String, val thumb: String, val privacy: String)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
-    Rel("Versão 6", listOf("Player do YouTube dentro do app (vídeos públicos e não listados)"), listOf()),
-    Rel("Versão 5", listOf("Aba YouTube: entre com sua conta Google e veja seus vídeos, inclusive os privados"), listOf()),
+    Rel("Versão 7", listOf("Filmes em grade com capas grandes", "Toque na capa para abrir o filme", "Interface sem emojis"), listOf("Aba YouTube e login Google")),
+    Rel("Versão 6", listOf("Player do YouTube dentro do app"), listOf()),
+    Rel("Versão 5", listOf("Aba YouTube com login Google"), listOf()),
     Rel("Versão 4", listOf("Transmissão para a TV pelo próprio app (Chromecast)", "Miniatura com uma cena do episódio"), listOf("Capa dos episódios", "Botão de espelhar a tela")),
     Rel("Versão 3", listOf("Séries com temporadas em pastas", "Transmitir para a TV (espelhar a tela)", "Aba Novidades"), listOf("Aba Secretas (senha e digital)")),
     Rel("Versão 2", listOf("Capas e descrição", "Legenda .srt", "Player em tela cheia com ±10 s", "Ícone do app"), listOf()),
@@ -159,35 +152,6 @@ fun App(store: Store, act: FragmentActivity) {
     var dialog by remember { mutableStateOf("") }
     var delShow by remember { mutableStateOf<Show?>(null) }
     var onCover by remember { mutableStateOf<(String) -> Unit>({}) }
-    var yt by remember { mutableStateOf<List<Yt>>(emptyList()) }
-    var ytMsg by remember { mutableStateOf("Toque em Entrar com Google para ver seus vídeos.") }
-    var ytPlaying by remember { mutableStateOf<Yt?>(null) }
-    val scope = rememberCoroutineScope()
-
-    fun ytFetch(token: String) {
-        scope.launch {
-            ytMsg = "Carregando…"
-            val r = withContext(Dispatchers.IO) { runCatching { fetchVideos(token) } }
-            r.onSuccess { yt = it; ytMsg = if (it.isEmpty()) "Nenhum vídeo encontrado." else "" }
-            r.onFailure { ytMsg = "Erro: ${it.message}" }
-        }
-    }
-    val authLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
-        val t = runCatching { Identity.getAuthorizationClient(ctx).getAuthorizationResultFromIntent(r.data).accessToken }.getOrNull()
-        if (t != null) ytFetch(t) else ytMsg = "Login cancelado."
-    }
-    fun ytAuth() {
-        ytMsg = "Conectando…"
-        val req = AuthorizationRequest.builder()
-            .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/youtube.readonly"))).build()
-        Identity.getAuthorizationClient(ctx).authorize(req)
-            .addOnSuccessListener { res ->
-                val pi = res.pendingIntent
-                if (res.hasResolution() && pi != null) authLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
-                else res.accessToken?.let { ytFetch(it) }
-            }
-            .addOnFailureListener { ytMsg = "Falha no login: ${it.message}" }
-    }
 
     fun saveLib(l: List<Item>) { lib = l; store.save(l) }
     fun saveShows(l: List<Show>) { shows = l; store.saveShows(l) }
@@ -218,9 +182,7 @@ fun App(store: Store, act: FragmentActivity) {
     val sel = selected
     val sh = shows.find { it.name == showSel }
     val se = seasonSel
-    val yp = ytPlaying
     when {
-        yp != null -> YtPlayer(yp, act) { ytPlaying = null }
         cur != null -> Player(cur, store, act) { playing = null }
         sel != null -> Detail(
             sel,
@@ -228,6 +190,7 @@ fun App(store: Store, act: FragmentActivity) {
             onCover = { onCover = { c -> upd(sel, sel.copy(cover = c)) }; coverPick.launch(arrayOf("image/*")) },
             onSub = { subPick.launch(arrayOf("*/*")) },
             onSave = { upd(sel, it) },
+            onDel = { saveLib(lib.filter { !(it.uri == sel.uri && it.show == sel.show && it.season == sel.season) }); selected = null },
             onBack = { selected = null }
         )
         sh != null && se != null -> SeasonScreen(
@@ -255,13 +218,21 @@ fun App(store: Store, act: FragmentActivity) {
         }) { pad ->
             Column(Modifier.padding(pad)) {
                 TabRow(selectedTabIndex = tab) {
-                    listOf("Filmes", "Séries", "YouTube", "Novidades").forEachIndexed { i, n ->
+                    listOf("Filmes", "Séries", "Novidades").forEachIndexed { i, n ->
                         Tab(selected = tab == i, onClick = { tab = i }, text = { Text(n) })
                     }
                 }
                 when (tab) {
-                    0 -> LazyColumn {
-                        items(lib.filter { it.tab == 0 }) { x -> ItemRow(x, { selected = x }) { saveLib(lib - x) } }
+                    0 -> LazyVerticalGrid(
+                        GridCells.Fixed(2), contentPadding = PaddingValues(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(lib.filter { it.tab == 0 }) { x ->
+                            Column(Modifier.clickable { selected = x }) {
+                                Cover(x.cover, Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(12.dp)), x.uri)
+                                Text(x.title, Modifier.padding(top = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                     }
                     1 -> LazyColumn {
                         items(shows) { s ->
@@ -271,27 +242,7 @@ fun App(store: Store, act: FragmentActivity) {
                                     Text(s.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     Text("${s.seasons.size} temporada(s)", style = MaterialTheme.typography.bodySmall)
                                 }
-                                TextButton(onClick = { delShow = s }) { Text("✕") }
-                            }
-                        }
-                    }
-                    2 -> Column {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { ytAuth() }) { Text(if (yt.isEmpty()) "Entrar com Google" else "Atualizar") }
-                            if (yt.isNotEmpty()) TextButton(onClick = { yt = emptyList(); ytMsg = "Toque em Entrar com Google para ver seus vídeos." }) { Text("Sair") }
-                        }
-                        if (ytMsg.isNotEmpty()) Text(ytMsg, Modifier.padding(16.dp))
-                        LazyColumn {
-                            items(yt) { v ->
-                                Row(Modifier.fillMaxWidth().clickable {
-                                    if (v.privacy == "private") openYt(ctx, v.id) else ytPlaying = v
-                                }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    UrlThumb(v.thumb, Modifier.size(120.dp, 68.dp).clip(RoundedCornerShape(8.dp)))
-                                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                                        Text(v.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        Text(if (v.privacy == "private") "🔒 Privado" else if (v.privacy == "unlisted") "Não listado" else "Público", style = MaterialTheme.typography.bodySmall)
-                                    }
-                                }
+                                TextButton(onClick = { delShow = s }) { Text("Remover") }
                             }
                         }
                     }
@@ -332,7 +283,7 @@ fun Cover(uri: String, mod: Modifier, video: String = "") {
     }
     if (bmp != null) Image(bmp, null, mod, contentScale = ContentScale.Crop)
     else if (video.isNotEmpty()) Thumb(video, mod)
-    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Text("🎬") }
+    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant))
 }
 
 @Composable
@@ -344,7 +295,7 @@ fun ItemRow(x: Item, onClick: () -> Unit, onDel: () -> Unit) {
             Text(x.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (x.bio.isNotEmpty()) Text(x.bio, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
         }
-        TextButton(onClick = onDel) { Text("✕") }
+        TextButton(onClick = onDel) { Text("Remover") }
     }
 }
 
@@ -370,7 +321,7 @@ fun ShowScreen(
     LazyColumn(Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Column {
-                TextButton(onClick = onBack) { Text("← Voltar") }
+                TextButton(onClick = onBack) { Text("Voltar") }
                 Cover(sh.cover, Modifier.fillMaxWidth().height(260.dp).clip(RoundedCornerShape(12.dp)).clickable { onCover() })
                 Spacer(Modifier.height(12.dp))
                 Text(sh.name, style = MaterialTheme.typography.headlineSmall)
@@ -384,9 +335,9 @@ fun ShowScreen(
         }
         items(sh.seasons) { s ->
             Row(Modifier.fillMaxWidth().clickable { onSeason(s) }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("📁 $s", Modifier.weight(1f))
+                Text(s, Modifier.weight(1f))
                 Text("${eps.count { it.season == s }} ep.", style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { onDelSeason(s) }) { Text("✕") }
+                TextButton(onClick = { onDelSeason(s) }) { Text("Remover") }
             }
         }
         item { Button(onClick = onAddSeason, modifier = Modifier.padding(top = 12.dp)) { Text("+ Temporada") } }
@@ -399,7 +350,7 @@ fun SeasonScreen(sh: Show, season: String, eps: List<Item>, onOpen: (Item) -> Un
     BackHandler { onBack() }
     Scaffold(floatingActionButton = { FloatingActionButton(onClick = onAdd) { Text("+") } }) { pad ->
         Column(Modifier.padding(pad)) {
-            TextButton(onClick = onBack) { Text("← ${sh.name}") }
+            TextButton(onClick = onBack) { Text("Voltar para ${sh.name}") }
             Text(season, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleLarge)
             if (eps.isEmpty()) Text("Toque no + para adicionar os episódios.", Modifier.padding(16.dp))
             LazyColumn { items(eps) { x -> ItemRow(x, { onOpen(x) }) { onDel(x) } } }
@@ -421,27 +372,28 @@ fun Novidades() {
 }
 
 @Composable
-fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onBack: () -> Unit) {
+fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onDel: () -> Unit, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var edit by remember { mutableStateOf(false) }
     BackHandler { onBack() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        TextButton(onClick = onBack) { Text("← Voltar") }
-        if (m.tab == 1) Thumb(m.uri, Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(12.dp)))
-        else Cover(m.cover, Modifier.fillMaxWidth().height(320.dp).clip(RoundedCornerShape(12.dp)), m.uri)
+        TextButton(onClick = onBack) { Text("Voltar") }
+        if (m.tab == 1) Thumb(m.uri, Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(12.dp)).clickable { onPlay() })
+        else Cover(m.cover, Modifier.fillMaxWidth().height(420.dp).clip(RoundedCornerShape(12.dp)).clickable { onPlay() }, m.uri)
         Spacer(Modifier.height(12.dp))
         Text(m.title, style = MaterialTheme.typography.headlineSmall)
         Text(if (m.bio.isEmpty()) "Sem descrição. Toque em Editar para escrever." else m.bio, Modifier.padding(vertical = 12.dp))
-        Button(onClick = onPlay, modifier = Modifier.fillMaxWidth()) { Text("▶ Assistir") }
+        Button(onClick = onPlay, modifier = Modifier.fillMaxWidth()) { Text("Assistir") }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Transmitir para a TV", Modifier.weight(1f))
             AndroidView(factory = { c -> MediaRouteButton(c).also { b -> runCatching { CastButtonFactory.setUpMediaRouteButton(c, b) } } }, modifier = Modifier.size(48.dp))
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (m.tab == 0) OutlinedButton(onClick = onCover, modifier = Modifier.weight(1f)) { Text("Capa") }
-            OutlinedButton(onClick = onSub, modifier = Modifier.weight(1f)) { Text(if (m.sub.isEmpty()) "Legenda" else "Legenda ✓") }
+            OutlinedButton(onClick = onSub, modifier = Modifier.weight(1f)) { Text(if (m.sub.isEmpty()) "Legenda" else "Legenda (ok)") }
             OutlinedButton(onClick = { edit = true }, modifier = Modifier.weight(1f)) { Text("Editar") }
         }
+        TextButton(onClick = onDel, modifier = Modifier.padding(top = 8.dp)) { Text("Remover da lista") }
     }
     if (edit) {
         var t by remember { mutableStateOf(m.title) }
@@ -527,7 +479,7 @@ fun Thumb(uri: String, mod: Modifier) {
     LaunchedEffect(uri) { bmp = withContext(Dispatchers.IO) { frameOf(ctx, uri)?.asImageBitmap() } }
     val b = bmp
     if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop)
-    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Text("🎬") }
+    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant))
 }
 
 fun frameOf(c: Context, uri: String): Bitmap? {
@@ -579,7 +531,7 @@ fun CastRemote(m: Item, store: Store, act: FragmentActivity, sess: CastSession, 
         Text(msg, Modifier.padding(vertical = 16.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { seek(-10_000) }) { Text("−10 s") }
-            Button(onClick = { client?.togglePlayback() }) { Text("⏯") }
+            Button(onClick = { client?.togglePlayback() }) { Text("Play/Pausa") }
             OutlinedButton(onClick = { seek(10_000) }) { Text("+10 s") }
         }
         TextButton(onClick = {
@@ -664,109 +616,4 @@ class CastOptionsProvider : OptionsProvider {
     override fun getCastOptions(c: Context): CastOptions =
         CastOptions.Builder().setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID).build()
     override fun getAdditionalSessionProviders(c: Context): List<SessionProvider>? = null
-}
-
-fun http(url: String, token: String): JSONObject {
-    val c = URL(url).openConnection() as HttpURLConnection
-    c.setRequestProperty("Authorization", "Bearer $token")
-    val code = c.responseCode
-    val txt = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
-    if (code !in 200..299) error("HTTP $code ${txt.take(150)}")
-    return JSONObject(txt)
-}
-
-// Lista os uploads do canal da conta (inclui privados e não listados)
-fun fetchVideos(token: String): List<Yt> {
-    val b = "https://www.googleapis.com/youtube/v3/"
-    val up = http(b + "channels?part=contentDetails&mine=true", token).getJSONArray("items").getJSONObject(0)
-        .getJSONObject("contentDetails").getJSONObject("relatedPlaylists").getString("uploads")
-    val out = ArrayList<Yt>()
-    var page = ""
-    repeat(6) {
-        val j = http(b + "playlistItems?part=snippet,status&maxResults=50&playlistId=$up$page", token)
-        val a = j.getJSONArray("items")
-        for (i in 0 until a.length()) {
-            val o = a.getJSONObject(i)
-            val sn = o.getJSONObject("snippet")
-            val th = sn.optJSONObject("thumbnails")?.let { t -> (t.optJSONObject("medium") ?: t.optJSONObject("default"))?.optString("url") } ?: ""
-            out += Yt(sn.getJSONObject("resourceId").getString("videoId"), sn.getString("title"), th, o.optJSONObject("status")?.optString("privacyStatus") ?: "")
-        }
-        val n = j.optString("nextPageToken")
-        if (n.isEmpty()) return out
-        page = "&pageToken=$n"
-    }
-    return out
-}
-
-@Composable
-fun UrlThumb(url: String, mod: Modifier) {
-    var bmp by remember(url) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
-    LaunchedEffect(url) {
-        if (url.isNotEmpty()) bmp = withContext(Dispatchers.IO) {
-            runCatching { URL(url).openStream().use { BitmapFactory.decodeStream(it) }?.asImageBitmap() }.getOrNull()
-        }
-    }
-    val b = bmp
-    if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop)
-    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Text("▶") }
-}
-
-fun openYt(c: Context, id: String) {
-    runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$id"))) }
-}
-
-// Player do YouTube dentro do app (embed). Vídeos privados não tocam aqui: abrem no app do YouTube.
-@Composable
-fun YtPlayer(v: Yt, act: FragmentActivity, onBack: () -> Unit) {
-    val ctx = LocalContext.current
-    var full by remember { mutableStateOf(false) }
-    val web = remember {
-        WebView(ctx).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            webViewClient = WebViewClient()
-            webChromeClient = WebChromeClient()
-            setBackgroundColor(android.graphics.Color.BLACK)
-            val html = "<html><body style='margin:0;background:#000'><iframe width='100%' height='100%' style='border:0' " +
-                "src='https://www.youtube.com/embed/${v.id}?autoplay=1&playsinline=1&rel=0&fs=0' " +
-                "allow='autoplay; encrypted-media' allowfullscreen></iframe></body></html>"
-            loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "utf-8", null)
-        }
-    }
-    BackHandler { if (full) full = false else onBack() }
-    DisposableEffect(full) {
-        if (full) {
-            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            val c = WindowCompat.getInsetsController(act.window, act.window.decorView)
-            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            c.hide(WindowInsetsCompat.Type.systemBars())
-            onDispose {
-                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                c.show(WindowInsetsCompat.Type.systemBars())
-            }
-        } else onDispose { }
-    }
-    DisposableEffect(Unit) {
-        val o = LifecycleEventObserver { _, e ->
-            if (e == Lifecycle.Event.ON_STOP) web.onPause() else if (e == Lifecycle.Event.ON_START) web.onResume()
-        }
-        act.lifecycle.addObserver(o)
-        onDispose { act.lifecycle.removeObserver(o); web.loadUrl("about:blank"); web.destroy() }
-    }
-    Column(Modifier.fillMaxSize()) {
-        if (!full) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("← Voltar") }
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { openYt(ctx, v.id) }) { Text("Abrir no YouTube") }
-        }
-        AndroidView(factory = { web }, modifier = if (full) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-        if (!full) Column(Modifier.padding(16.dp)) {
-            Text(v.title, style = MaterialTheme.typography.titleMedium)
-            Text(if (v.privacy == "unlisted") "Não listado" else "Público", style = MaterialTheme.typography.bodySmall)
-            OutlinedButton(onClick = { full = true }, modifier = Modifier.padding(top = 12.dp)) { Text("⛶ Tela cheia") }
-            Text("Se aparecer erro de vídeo indisponível, o dono bloqueou a reprodução fora do YouTube. Toque em Abrir no YouTube.",
-                Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
-        }
-    }
 }
