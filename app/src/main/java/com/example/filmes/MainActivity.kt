@@ -31,6 +31,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -78,6 +79,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 8", listOf("Capas e miniaturas com mais qualidade"), listOf()),
     Rel("Versão 7", listOf("Filmes em grade com capas grandes", "Toque na capa para abrir o filme", "Interface sem emojis"), listOf("Aba YouTube e login Google")),
     Rel("Versão 6", listOf("Player do YouTube dentro do app"), listOf()),
     Rel("Versão 5", listOf("Aba YouTube com login Google"), listOf()),
@@ -276,12 +278,17 @@ fun Cover(uri: String, mod: Modifier, video: String = "") {
     val ctx = LocalContext.current
     val bmp = remember(uri) {
         if (uri.isEmpty()) null else runCatching {
-            ctx.contentResolver.openInputStream(Uri.parse(uri))!!.use {
-                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 3 })
+            val u = Uri.parse(uri)
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(u)!!.use { BitmapFactory.decodeStream(it, null, o) }
+            var n = 1
+            while (minOf(o.outWidth, o.outHeight) / (n * 2) >= 800) n *= 2
+            ctx.contentResolver.openInputStream(u)!!.use {
+                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = n })
             }?.asImageBitmap()
         }.getOrNull()
     }
-    if (bmp != null) Image(bmp, null, mod, contentScale = ContentScale.Crop)
+    if (bmp != null) Image(bmp, null, mod, contentScale = ContentScale.Crop, filterQuality = FilterQuality.High)
     else if (video.isNotEmpty()) Thumb(video, mod)
     else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant))
 }
@@ -478,12 +485,12 @@ fun Thumb(uri: String, mod: Modifier) {
     var bmp by remember(uri) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     LaunchedEffect(uri) { bmp = withContext(Dispatchers.IO) { frameOf(ctx, uri)?.asImageBitmap() } }
     val b = bmp
-    if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop)
+    if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop, filterQuality = FilterQuality.High)
     else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant))
 }
 
 fun frameOf(c: Context, uri: String): Bitmap? {
-    val f = File(c.cacheDir, "th_${uri.hashCode()}.jpg")
+    val f = File(c.cacheDir, "th2_${uri.hashCode()}.jpg")
     if (f.exists()) return BitmapFactory.decodeFile(f.path)
     return runCatching {
         val r = MediaMetadataRetriever()
@@ -492,8 +499,8 @@ fun frameOf(c: Context, uri: String): Bitmap? {
         val bm = r.getFrameAtTime(dur * 200, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         r.release()
         bm?.let {
-            val sc = Bitmap.createScaledBitmap(it, 480, (480f * it.height / it.width).toInt(), true)
-            f.outputStream().use { o -> sc.compress(Bitmap.CompressFormat.JPEG, 80, o) }
+            val sc = Bitmap.createScaledBitmap(it, 960, (960f * it.height / it.width).toInt(), true)
+            f.outputStream().use { o -> sc.compress(Bitmap.CompressFormat.JPEG, 90, o) }
             sc
         }
     }.getOrNull()
