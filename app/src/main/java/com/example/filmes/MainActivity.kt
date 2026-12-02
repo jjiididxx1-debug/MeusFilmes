@@ -69,6 +69,13 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import android.provider.DocumentsContract
+import android.util.Base64
+import android.widget.Toast
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -79,6 +86,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 9", listOf("Backup e restauração da lista", "Importar pasta inteira da série", "Capas e sinopses automáticas (TMDB)", "Aba Novidades virou Ajustes"), listOf()),
     Rel("Versão 8", listOf("Capas e miniaturas com mais qualidade"), listOf()),
     Rel("Versão 7", listOf("Filmes em grade com capas grandes", "Toque na capa para abrir o filme", "Interface sem emojis"), listOf("Aba YouTube e login Google")),
     Rel("Versão 6", listOf("Player do YouTube dentro do app"), listOf()),
@@ -116,6 +124,9 @@ class Store(ctx: Context) {
         l.forEach { a.put(JSONObject().put("n", it.name).put("c", it.cover).put("b", it.bio).put("s", JSONArray(it.seasons))) }
         p.edit().putString("shows", a.toString()).apply()
     }
+    var tmdb: String
+        get() = p.getString("tmdb", "") ?: ""
+        set(v) { p.edit().putString("tmdb", v.trim()).apply() }
     fun pos(u: String): Long = p.getLong("p_$u", 0L)
     fun setPos(u: String, v: Long) = p.edit().putLong("p_$u", v).apply()
 }
@@ -159,7 +170,7 @@ fun App(store: Store, act: FragmentActivity) {
     fun saveShows(l: List<Show>) { shows = l; store.saveShows(l) }
     fun upd(old: Item, new: Item) {
         saveLib(lib.map { if (it.uri == old.uri && it.show == old.show && it.season == old.season) new else it })
-        selected = new
+        if (selected != null) selected = new
     }
     fun updShow(old: Show, new: Show) = saveShows(shows.map { if (it.name == old.name) new else it })
 
@@ -173,11 +184,101 @@ fun App(store: Store, act: FragmentActivity) {
         saveLib(lib + add)
     }
     val coverPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
-        if (u != null) { keep(ctx, u); onCover(u.toString()) }
+        if (u != null) onCover(saveCover(ctx, u))
     }
     val subPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         val s = selected
         if (u != null && s != null) { keep(ctx, u); upd(s, s.copy(sub = u.toString())) }
+    }
+
+    val scope = rememberCoroutineScope()
+    var treeMode by remember { mutableStateOf("") }
+    var pending by remember { mutableStateOf<JSONObject?>(null) }
+    fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_LONG).show()
+
+    fun autoMovie(x: Item) {
+        if (store.tmdb.isEmpty()) { toast("Cole a chave do TMDB em Ajustes"); return }
+        scope.launch {
+            toast("Buscando...")
+            val r = withContext(Dispatchers.IO) { runCatching { tmdbFind(ctx, store.tmdb, x.title, false) } }
+            val v = r.getOrNull()
+            if (v == null) toast(if (r.isFailure) "Erro de rede ou chave inválida" else "Não encontrei esse título")
+            else upd(x, x.copy(cover = v.second.ifEmpty { x.cover }, bio = v.first.ifEmpty { x.bio }))
+        }
+    }
+    fun autoShow(s: Show) {
+        if (store.tmdb.isEmpty()) { toast("Cole a chave do TMDB em Ajustes"); return }
+        scope.launch {
+            toast("Buscando...")
+            val r = withContext(Dispatchers.IO) { runCatching { tmdbFind(ctx, store.tmdb, s.name, true) } }
+            val v = r.getOrNull()
+            if (v == null) toast(if (r.isFailure) "Erro de rede ou chave inválida" else "Não encontrei esse título")
+            else updShow(s, s.copy(cover = v.second.ifEmpty { s.cover }, bio = v.first.ifEmpty { s.bio }))
+        }
+    }
+    fun autoAll() {
+        if (store.tmdb.isEmpty()) { toast("Cole a chave do TMDB acima"); return }
+        scope.launch {
+            toast("Buscando capas, aguarde...")
+            var ok = 0
+            for (x in lib.filter { it.tab == 0 && it.cover.isEmpty() }) {
+                val v = withContext(Dispatchers.IO) { runCatching { tmdbFind(ctx, store.tmdb, x.title, false) }.getOrNull() }
+                if (v != null) { upd(x, x.copy(cover = v.second.ifEmpty { x.cover }, bio = x.bio.ifEmpty { v.first })); ok++ }
+            }
+            for (s in shows.filter { it.cover.isEmpty() }) {
+                val v = withContext(Dispatchers.IO) { runCatching { tmdbFind(ctx, store.tmdb, s.name, true) }.getOrNull() }
+                if (v != null) { updShow(s, s.copy(cover = v.second.ifEmpty { s.cover }, bio = s.bio.ifEmpty { v.first })); ok++ }
+            }
+            toast("Encontrados: $ok")
+        }
+    }
+
+    val exportPick = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { u ->
+        if (u != null) scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { ctx.contentResolver.openOutputStream(u)!!.use { it.write(exportBackup(ctx, store).toByteArray()) } }.isSuccess
+            }
+            toast(if (ok) "Backup salvo" else "Não consegui salvar o backup")
+        }
+    }
+    val treePick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
+        if (u != null) {
+            runCatching { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            val mode = treeMode
+            val bk = pending
+            scope.launch {
+                toast("Lendo a pasta...")
+                val files = withContext(Dispatchers.IO) { runCatching { scan(ctx, u) }.getOrDefault(emptyList()) }
+                if (mode == "restore" && bk != null) {
+                    val (its, shs, miss) = withContext(Dispatchers.IO) { buildRestore(ctx, bk, files) }
+                    saveLib(its)
+                    saveShows(shs)
+                    pending = null
+                    toast("Lista restaurada. Arquivos não encontrados: $miss")
+                } else {
+                    val r = buildSeries(u, files)
+                    if (r == null) toast("Nenhum vídeo encontrado nessa pasta")
+                    else {
+                        val (sw, its) = r
+                        saveShows(shows.filter { it.name != sw.name } + sw)
+                        saveLib(lib.filter { it.show != sw.name } + its)
+                        toast("Série importada: ${sw.name}")
+                    }
+                }
+            }
+        }
+    }
+    val importPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) {
+            val j = runCatching { JSONObject(ctx.contentResolver.openInputStream(u)!!.bufferedReader().use { it.readText() }) }.getOrNull()
+            if (j == null || !j.has("items")) toast("Arquivo de backup inválido")
+            else {
+                pending = j
+                treeMode = "restore"
+                toast("Agora escolha a pasta onde estão os vídeos")
+                treePick.launch(null)
+            }
+        }
     }
 
     val cur = playing
@@ -192,6 +293,7 @@ fun App(store: Store, act: FragmentActivity) {
             onCover = { onCover = { c -> upd(sel, sel.copy(cover = c)) }; coverPick.launch(arrayOf("image/*")) },
             onSub = { subPick.launch(arrayOf("*/*")) },
             onSave = { upd(sel, it) },
+            onAuto = { autoMovie(sel) },
             onDel = { saveLib(lib.filter { !(it.uri == sel.uri && it.show == sel.show && it.season == sel.season) }); selected = null },
             onBack = { selected = null }
         )
@@ -212,6 +314,7 @@ fun App(store: Store, act: FragmentActivity) {
             },
             onCover = { onCover = { c -> updShow(sh, sh.copy(cover = c)) }; coverPick.launch(arrayOf("image/*")) },
             onBio = { updShow(sh, sh.copy(bio = it)) },
+            onAuto = { autoShow(sh) },
             onBack = { showSel = null }
         )
         else -> Scaffold(floatingActionButton = {
@@ -220,7 +323,7 @@ fun App(store: Store, act: FragmentActivity) {
         }) { pad ->
             Column(Modifier.padding(pad)) {
                 TabRow(selectedTabIndex = tab) {
-                    listOf("Filmes", "Séries", "Novidades").forEachIndexed { i, n ->
+                    listOf("Filmes", "Séries", "Ajustes").forEachIndexed { i, n ->
                         Tab(selected = tab == i, onClick = { tab = i }, text = { Text(n) })
                     }
                 }
@@ -237,6 +340,7 @@ fun App(store: Store, act: FragmentActivity) {
                         }
                     }
                     1 -> LazyColumn {
+                        item { Button(onClick = { treeMode = "series"; treePick.launch(null) }, modifier = Modifier.padding(12.dp)) { Text("Importar pasta inteira") } }
                         items(shows) { s ->
                             Row(Modifier.fillMaxWidth().clickable { showSel = s.name }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Cover(s.cover, Modifier.size(64.dp, 96.dp).clip(RoundedCornerShape(8.dp)))
@@ -248,7 +352,7 @@ fun App(store: Store, act: FragmentActivity) {
                             }
                         }
                     }
-                    else -> Novidades()
+                    else -> Ajustes(store, { exportPick.launch("meus-filmes-backup.json") }, { importPick.launch(arrayOf("*/*")) }, { autoAll() })
                 }
             }
         }
@@ -321,7 +425,7 @@ fun TextDialog(title: String, initial: String, lines: Int, onDismiss: () -> Unit
 @Composable
 fun ShowScreen(
     sh: Show, eps: List<Item>, onSeason: (String) -> Unit, onAddSeason: () -> Unit, onDelSeason: (String) -> Unit,
-    onCover: () -> Unit, onBio: (String) -> Unit, onBack: () -> Unit
+    onCover: () -> Unit, onBio: (String) -> Unit, onAuto: () -> Unit, onBack: () -> Unit
 ) {
     var edit by remember { mutableStateOf(false) }
     BackHandler { onBack() }
@@ -336,6 +440,7 @@ fun ShowScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onCover) { Text("Capa") }
                     OutlinedButton(onClick = { edit = true }) { Text("Descrição") }
+                    OutlinedButton(onClick = onAuto) { Text("Buscar auto") }
                 }
                 Text("Temporadas", Modifier.padding(top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleMedium)
             }
@@ -379,7 +484,7 @@ fun Novidades() {
 }
 
 @Composable
-fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onDel: () -> Unit, onBack: () -> Unit) {
+fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onDel: () -> Unit, onAuto: () -> Unit, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var edit by remember { mutableStateOf(false) }
     BackHandler { onBack() }
@@ -400,6 +505,7 @@ fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, 
             OutlinedButton(onClick = onSub, modifier = Modifier.weight(1f)) { Text(if (m.sub.isEmpty()) "Legenda" else "Legenda (ok)") }
             OutlinedButton(onClick = { edit = true }, modifier = Modifier.weight(1f)) { Text("Editar") }
         }
+        if (m.tab == 0) OutlinedButton(onClick = onAuto, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Buscar capa e sinopse") }
         TextButton(onClick = onDel, modifier = Modifier.padding(top = 8.dp)) { Text("Remover da lista") }
     }
     if (edit) {
@@ -623,4 +729,174 @@ class CastOptionsProvider : OptionsProvider {
     override fun getCastOptions(c: Context): CastOptions =
         CastOptions.Builder().setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID).build()
     override fun getAdditionalSessionProviders(c: Context): List<SessionProvider>? = null
+}
+
+data class F(val dir: String, val name: String, val uri: Uri, val mime: String)
+
+// Lista todos os arquivos de uma pasta escolhida (até 4 níveis de subpastas)
+fun scan(c: Context, tree: Uri): List<F> {
+    val out = ArrayList<F>()
+    fun walk(docId: String, dir: String, depth: Int) {
+        val kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
+        val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+        c.contentResolver.query(kids, cols, null, null, null)?.use { q ->
+            while (q.moveToNext()) {
+                val id = q.getString(0)
+                val n = q.getString(1)
+                val m = q.getString(2) ?: ""
+                if (m == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (depth < 4) walk(id, if (dir.isEmpty()) n else "$dir/$n", depth + 1)
+                } else out += F(dir, n, DocumentsContract.buildDocumentUriUsingTree(tree, id), m)
+            }
+        }
+    }
+    walk(DocumentsContract.getTreeDocumentId(tree), "", 0)
+    return out
+}
+
+fun isVideo(f: F) = f.mime.startsWith("video/") || f.name.lowercase().let { it.endsWith(".mkv") || it.endsWith(".mp4") || it.endsWith(".avi") }
+
+// A pasta vira a série, cada subpasta vira uma temporada e cada vídeo um episódio (com .srt de mesmo nome)
+fun buildSeries(tree: Uri, files: List<F>): Pair<Show, List<Item>>? {
+    val vids = files.filter { isVideo(it) }
+    if (vids.isEmpty()) return null
+    val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast('/').substringAfterLast(':').ifEmpty { "Série" }
+    val subs = files.filter { it.name.lowercase().endsWith(".srt") }
+    val items = vids.sortedWith(compareBy({ it.dir }, { it.name })).map { f ->
+        val base = f.name.substringBeforeLast('.').lowercase()
+        val sub = subs.firstOrNull { it.dir == f.dir && it.name.lowercase().startsWith(base) }
+        Item(f.uri.toString(), f.name.substringBeforeLast('.'), 1, sub = sub?.uri?.toString() ?: "",
+            show = name, season = f.dir.substringBefore('/').ifEmpty { "Temporada 1" })
+    }
+    val seasons = items.map { it.season }.distinct().sortedWith(compareBy({ n -> n.filter { it.isDigit() }.toIntOrNull() ?: 0 }, { it }))
+    return Show(name, seasons = seasons) to items
+}
+
+fun coverToB64(c: Context, uri: String): String = if (uri.isEmpty()) "" else runCatching {
+    c.contentResolver.openInputStream(Uri.parse(uri))!!.use { Base64.encodeToString(it.readBytes(), Base64.NO_WRAP) }
+}.getOrDefault("")
+
+fun b64ToCover(c: Context, b: String): String {
+    if (b.isEmpty()) return ""
+    val f = File(c.filesDir, "cv_${System.nanoTime()}.jpg")
+    f.writeBytes(Base64.decode(b, Base64.NO_WRAP))
+    return Uri.fromFile(f).toString()
+}
+
+// Copia a capa escolhida para dentro do app, já em boa resolução
+fun saveCover(c: Context, u: Uri): String = runCatching {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    c.contentResolver.openInputStream(u)!!.use { BitmapFactory.decodeStream(it, null, o) }
+    var n = 1
+    while (minOf(o.outWidth, o.outHeight) / (n * 2) >= 900) n *= 2
+    val bm = c.contentResolver.openInputStream(u)!!.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = n }) }!!
+    val f = File(c.filesDir, "cv_${System.nanoTime()}.jpg")
+    f.outputStream().use { bm.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+    Uri.fromFile(f).toString()
+}.getOrDefault(u.toString())
+
+fun exportBackup(c: Context, store: Store): String {
+    val a = JSONArray()
+    store.load().forEach { x ->
+        a.put(JSONObject().put("t", x.title).put("k", x.tab).put("b", x.bio).put("w", x.show).put("n", x.season)
+            .put("f", runCatching { nameOf(c, Uri.parse(x.uri)) }.getOrDefault(x.title)).put("c", coverToB64(c, x.cover)))
+    }
+    val sh = JSONArray()
+    store.loadShows().forEach { s ->
+        sh.put(JSONObject().put("n", s.name).put("b", s.bio).put("s", JSONArray(s.seasons)).put("c", coverToB64(c, s.cover)))
+    }
+    return JSONObject().put("items", a).put("shows", sh).toString()
+}
+
+// Reencontra os vídeos pelo nome do arquivo dentro da pasta escolhida
+fun buildRestore(c: Context, bk: JSONObject, files: List<F>): Triple<List<Item>, List<Show>, Int> {
+    val byName = files.filter { isVideo(it) }.associateBy { it.name.substringBeforeLast('.').lowercase() }
+    val items = ArrayList<Item>()
+    var miss = 0
+    val a = bk.getJSONArray("items")
+    for (i in 0 until a.length()) {
+        val o = a.getJSONObject(i)
+        val f = byName[o.optString("f").lowercase()]
+        if (f == null) { miss++; continue }
+        items += Item(f.uri.toString(), o.getString("t"), o.getInt("k"), b64ToCover(c, o.optString("c")), o.optString("b"), "", o.optString("w"), o.optString("n"))
+    }
+    val shows = ArrayList<Show>()
+    val sa = bk.optJSONArray("shows") ?: JSONArray()
+    for (i in 0 until sa.length()) {
+        val o = sa.getJSONObject(i)
+        val ss = o.getJSONArray("s")
+        shows += Show(o.getString("n"), b64ToCover(c, o.optString("c")), o.optString("b"), (0 until ss.length()).map { ss.getString(it) })
+    }
+    return Triple(items, shows, miss)
+}
+
+fun cleanTitle(raw: String): Pair<String, String> {
+    val s = raw.replace(Regex("[._]"), " ")
+    val y = Regex("\\b(19|20)\\d{2}\\b").find(s)
+    val t = (if (y != null) s.substring(0, y.range.first) else s)
+        .replace(Regex("(?i)\\b(480p|720p|1080p|2160p|4k|bluray|brrip|webrip|web dl|dublado|legendado|x264|x265)\\b.*"), "")
+        .trim()
+    return t to (y?.value ?: "")
+}
+
+fun getJson(url: String): JSONObject {
+    val cn = URL(url).openConnection() as HttpURLConnection
+    cn.connectTimeout = 10000
+    cn.readTimeout = 10000
+    val code = cn.responseCode
+    val txt = (if (code in 200..299) cn.inputStream else cn.errorStream).bufferedReader().use { it.readText() }
+    if (code !in 200..299) error("HTTP $code")
+    return JSONObject(txt)
+}
+
+// Busca no TMDB: devolve (sinopse, capa salva dentro do app) ou null se não achar
+fun tmdbFind(c: Context, key: String, raw: String, tv: Boolean): Pair<String, String>? {
+    val (t, y) = cleanTitle(raw)
+    if (t.isBlank()) return null
+    val kind = if (tv) "tv" else "movie"
+    val yp = if (y.isNotEmpty()) (if (tv) "&first_air_date_year=$y" else "&year=$y") else ""
+    val r = getJson("https://api.themoviedb.org/3/search/$kind?api_key=$key&language=pt-BR&query=${URLEncoder.encode(t, "UTF-8")}$yp").getJSONArray("results")
+    if (r.length() == 0) return null
+    val o = r.getJSONObject(0)
+    val pp = o.optString("poster_path")
+    var cover = ""
+    if (pp.isNotEmpty() && pp != "null") {
+        val f = File(c.filesDir, "cv_${System.nanoTime()}.jpg")
+        URL("https://image.tmdb.org/t/p/w780$pp").openStream().use { i -> f.outputStream().use { out -> i.copyTo(out) } }
+        cover = Uri.fromFile(f).toString()
+    }
+    return o.optString("overview") to cover
+}
+
+@Composable
+fun Ajustes(store: Store, onExport: () -> Unit, onImport: () -> Unit, onAll: () -> Unit) {
+    var k by remember { mutableStateOf(store.tmdb) }
+    LazyColumn(Modifier.padding(16.dp)) {
+        item {
+            Column {
+                Text("Backup", style = MaterialTheme.typography.titleMedium)
+                Text("Salva a lista, as capas e as descrições num arquivo. Ao importar, você escolhe a pasta dos vídeos e o app reencontra os arquivos pelo nome. Importar substitui a lista atual.",
+                    Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onExport) { Text("Exportar lista") }
+                    OutlinedButton(onClick = onImport) { Text("Importar lista") }
+                }
+                Text("Capas e sinopses automáticas", Modifier.padding(top = 24.dp), style = MaterialTheme.typography.titleMedium)
+                Text("Crie uma conta gratuita em themoviedb.org, abra Configurações, depois API, e cole aqui a Chave da API (API Key).",
+                    Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(k, { k = it; store.tmdb = it }, singleLine = true, label = { Text("Chave do TMDB") }, modifier = Modifier.fillMaxWidth())
+                Button(onClick = onAll, modifier = Modifier.padding(top = 8.dp)) { Text("Buscar capas de tudo") }
+                Text("Este produto usa a API do TMDB, mas não é endossado nem certificado pelo TMDB.",
+                    Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+                Text("Novidades", Modifier.padding(top = 24.dp, bottom = 8.dp), style = MaterialTheme.typography.titleMedium)
+            }
+        }
+        items(releases) { r ->
+            Column(Modifier.padding(bottom = 20.dp)) {
+                Text(r.v, style = MaterialTheme.typography.titleMedium)
+                r.entrou.forEach { Text("+  $it") }
+                r.saiu.forEach { Text("−  $it", color = MaterialTheme.colorScheme.error) }
+            }
+        }
+    }
 }
