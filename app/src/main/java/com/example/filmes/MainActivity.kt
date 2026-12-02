@@ -72,6 +72,9 @@ import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.launch
 import java.net.HttpURLConnection
 import java.net.URL
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -83,6 +86,7 @@ data class Yt(val id: String, val title: String, val thumb: String, val privacy:
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 6", listOf("Player do YouTube dentro do app (vídeos públicos e não listados)"), listOf()),
     Rel("Versão 5", listOf("Aba YouTube: entre com sua conta Google e veja seus vídeos, inclusive os privados"), listOf()),
     Rel("Versão 4", listOf("Transmissão para a TV pelo próprio app (Chromecast)", "Miniatura com uma cena do episódio"), listOf("Capa dos episódios", "Botão de espelhar a tela")),
     Rel("Versão 3", listOf("Séries com temporadas em pastas", "Transmitir para a TV (espelhar a tela)", "Aba Novidades"), listOf("Aba Secretas (senha e digital)")),
@@ -157,6 +161,7 @@ fun App(store: Store, act: FragmentActivity) {
     var onCover by remember { mutableStateOf<(String) -> Unit>({}) }
     var yt by remember { mutableStateOf<List<Yt>>(emptyList()) }
     var ytMsg by remember { mutableStateOf("Toque em Entrar com Google para ver seus vídeos.") }
+    var ytPlaying by remember { mutableStateOf<Yt?>(null) }
     val scope = rememberCoroutineScope()
 
     fun ytFetch(token: String) {
@@ -213,7 +218,9 @@ fun App(store: Store, act: FragmentActivity) {
     val sel = selected
     val sh = shows.find { it.name == showSel }
     val se = seasonSel
+    val yp = ytPlaying
     when {
+        yp != null -> YtPlayer(yp, act) { ytPlaying = null }
         cur != null -> Player(cur, store, act) { playing = null }
         sel != null -> Detail(
             sel,
@@ -277,7 +284,7 @@ fun App(store: Store, act: FragmentActivity) {
                         LazyColumn {
                             items(yt) { v ->
                                 Row(Modifier.fillMaxWidth().clickable {
-                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=${v.id}"))) }
+                                    if (v.privacy == "private") openYt(ctx, v.id) else ytPlaying = v
                                 }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     UrlThumb(v.thumb, Modifier.size(120.dp, 68.dp).clip(RoundedCornerShape(8.dp)))
                                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
@@ -702,4 +709,64 @@ fun UrlThumb(url: String, mod: Modifier) {
     val b = bmp
     if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop)
     else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Text("▶") }
+}
+
+fun openYt(c: Context, id: String) {
+    runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$id"))) }
+}
+
+// Player do YouTube dentro do app (embed). Vídeos privados não tocam aqui: abrem no app do YouTube.
+@Composable
+fun YtPlayer(v: Yt, act: FragmentActivity, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    var full by remember { mutableStateOf(false) }
+    val web = remember {
+        WebView(ctx).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            webViewClient = WebViewClient()
+            webChromeClient = WebChromeClient()
+            setBackgroundColor(android.graphics.Color.BLACK)
+            val html = "<html><body style='margin:0;background:#000'><iframe width='100%' height='100%' style='border:0' " +
+                "src='https://www.youtube.com/embed/${v.id}?autoplay=1&playsinline=1&rel=0&fs=0' " +
+                "allow='autoplay; encrypted-media' allowfullscreen></iframe></body></html>"
+            loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "utf-8", null)
+        }
+    }
+    BackHandler { if (full) full = false else onBack() }
+    DisposableEffect(full) {
+        if (full) {
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            val c = WindowCompat.getInsetsController(act.window, act.window.decorView)
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            c.hide(WindowInsetsCompat.Type.systemBars())
+            onDispose {
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                c.show(WindowInsetsCompat.Type.systemBars())
+            }
+        } else onDispose { }
+    }
+    DisposableEffect(Unit) {
+        val o = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_STOP) web.onPause() else if (e == Lifecycle.Event.ON_START) web.onResume()
+        }
+        act.lifecycle.addObserver(o)
+        onDispose { act.lifecycle.removeObserver(o); web.loadUrl("about:blank"); web.destroy() }
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (!full) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Voltar") }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { openYt(ctx, v.id) }) { Text("Abrir no YouTube") }
+        }
+        AndroidView(factory = { web }, modifier = if (full) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+        if (!full) Column(Modifier.padding(16.dp)) {
+            Text(v.title, style = MaterialTheme.typography.titleMedium)
+            Text(if (v.privacy == "unlisted") "Não listado" else "Público", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = { full = true }, modifier = Modifier.padding(top = 12.dp)) { Text("⛶ Tela cheia") }
+            Text("Se aparecer erro de vídeo indisponível, o dono bloqueou a reprodução fora do YouTube. Toque em Abrir no YouTube.",
+                Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
+        }
+    }
 }
