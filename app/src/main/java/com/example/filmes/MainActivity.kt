@@ -65,6 +65,13 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import androidx.activity.result.IntentSenderRequest
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import kotlinx.coroutines.launch
+import java.net.HttpURLConnection
+import java.net.URL
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -72,9 +79,11 @@ import org.json.JSONObject
 data class Item(val uri: String, val title: String, val tab: Int, val cover: String = "", val bio: String = "", val sub: String = "", val show: String = "", val season: String = "")
 data class Show(val name: String, val cover: String = "", val bio: String = "", val seasons: List<String> = emptyList())
 data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
+data class Yt(val id: String, val title: String, val thumb: String, val privacy: String)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 5", listOf("Aba YouTube: entre com sua conta Google e veja seus vídeos, inclusive os privados"), listOf()),
     Rel("Versão 4", listOf("Transmissão para a TV pelo próprio app (Chromecast)", "Miniatura com uma cena do episódio"), listOf("Capa dos episódios", "Botão de espelhar a tela")),
     Rel("Versão 3", listOf("Séries com temporadas em pastas", "Transmitir para a TV (espelhar a tela)", "Aba Novidades"), listOf("Aba Secretas (senha e digital)")),
     Rel("Versão 2", listOf("Capas e descrição", "Legenda .srt", "Player em tela cheia com ±10 s", "Ícone do app"), listOf()),
@@ -146,6 +155,34 @@ fun App(store: Store, act: FragmentActivity) {
     var dialog by remember { mutableStateOf("") }
     var delShow by remember { mutableStateOf<Show?>(null) }
     var onCover by remember { mutableStateOf<(String) -> Unit>({}) }
+    var yt by remember { mutableStateOf<List<Yt>>(emptyList()) }
+    var ytMsg by remember { mutableStateOf("Toque em Entrar com Google para ver seus vídeos.") }
+    val scope = rememberCoroutineScope()
+
+    fun ytFetch(token: String) {
+        scope.launch {
+            ytMsg = "Carregando…"
+            val r = withContext(Dispatchers.IO) { runCatching { fetchVideos(token) } }
+            r.onSuccess { yt = it; ytMsg = if (it.isEmpty()) "Nenhum vídeo encontrado." else "" }
+            r.onFailure { ytMsg = "Erro: ${it.message}" }
+        }
+    }
+    val authLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+        val t = runCatching { Identity.getAuthorizationClient(ctx).getAuthorizationResultFromIntent(r.data).accessToken }.getOrNull()
+        if (t != null) ytFetch(t) else ytMsg = "Login cancelado."
+    }
+    fun ytAuth() {
+        ytMsg = "Conectando…"
+        val req = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/youtube.readonly"))).build()
+        Identity.getAuthorizationClient(ctx).authorize(req)
+            .addOnSuccessListener { res ->
+                val pi = res.pendingIntent
+                if (res.hasResolution() && pi != null) authLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                else res.accessToken?.let { ytFetch(it) }
+            }
+            .addOnFailureListener { ytMsg = "Falha no login: ${it.message}" }
+    }
 
     fun saveLib(l: List<Item>) { lib = l; store.save(l) }
     fun saveShows(l: List<Show>) { shows = l; store.saveShows(l) }
@@ -211,7 +248,7 @@ fun App(store: Store, act: FragmentActivity) {
         }) { pad ->
             Column(Modifier.padding(pad)) {
                 TabRow(selectedTabIndex = tab) {
-                    listOf("Filmes", "Séries", "Novidades").forEachIndexed { i, n ->
+                    listOf("Filmes", "Séries", "YouTube", "Novidades").forEachIndexed { i, n ->
                         Tab(selected = tab == i, onClick = { tab = i }, text = { Text(n) })
                     }
                 }
@@ -228,6 +265,26 @@ fun App(store: Store, act: FragmentActivity) {
                                     Text("${s.seasons.size} temporada(s)", style = MaterialTheme.typography.bodySmall)
                                 }
                                 TextButton(onClick = { delShow = s }) { Text("✕") }
+                            }
+                        }
+                    }
+                    2 -> Column {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { ytAuth() }) { Text(if (yt.isEmpty()) "Entrar com Google" else "Atualizar") }
+                            if (yt.isNotEmpty()) TextButton(onClick = { yt = emptyList(); ytMsg = "Toque em Entrar com Google para ver seus vídeos." }) { Text("Sair") }
+                        }
+                        if (ytMsg.isNotEmpty()) Text(ytMsg, Modifier.padding(16.dp))
+                        LazyColumn {
+                            items(yt) { v ->
+                                Row(Modifier.fillMaxWidth().clickable {
+                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=${v.id}"))) }
+                                }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    UrlThumb(v.thumb, Modifier.size(120.dp, 68.dp).clip(RoundedCornerShape(8.dp)))
+                                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                        Text(v.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(if (v.privacy == "private") "🔒 Privado" else if (v.privacy == "unlisted") "Não listado" else "Público", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
                             }
                         }
                     }
@@ -600,4 +657,49 @@ class CastOptionsProvider : OptionsProvider {
     override fun getCastOptions(c: Context): CastOptions =
         CastOptions.Builder().setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID).build()
     override fun getAdditionalSessionProviders(c: Context): List<SessionProvider>? = null
+}
+
+fun http(url: String, token: String): JSONObject {
+    val c = URL(url).openConnection() as HttpURLConnection
+    c.setRequestProperty("Authorization", "Bearer $token")
+    val code = c.responseCode
+    val txt = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
+    if (code !in 200..299) error("HTTP $code ${txt.take(150)}")
+    return JSONObject(txt)
+}
+
+// Lista os uploads do canal da conta (inclui privados e não listados)
+fun fetchVideos(token: String): List<Yt> {
+    val b = "https://www.googleapis.com/youtube/v3/"
+    val up = http(b + "channels?part=contentDetails&mine=true", token).getJSONArray("items").getJSONObject(0)
+        .getJSONObject("contentDetails").getJSONObject("relatedPlaylists").getString("uploads")
+    val out = ArrayList<Yt>()
+    var page = ""
+    repeat(6) {
+        val j = http(b + "playlistItems?part=snippet,status&maxResults=50&playlistId=$up$page", token)
+        val a = j.getJSONArray("items")
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            val sn = o.getJSONObject("snippet")
+            val th = sn.optJSONObject("thumbnails")?.let { t -> (t.optJSONObject("medium") ?: t.optJSONObject("default"))?.optString("url") } ?: ""
+            out += Yt(sn.getJSONObject("resourceId").getString("videoId"), sn.getString("title"), th, o.optJSONObject("status")?.optString("privacyStatus") ?: "")
+        }
+        val n = j.optString("nextPageToken")
+        if (n.isEmpty()) return out
+        page = "&pageToken=$n"
+    }
+    return out
+}
+
+@Composable
+fun UrlThumb(url: String, mod: Modifier) {
+    var bmp by remember(url) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(url) {
+        if (url.isNotEmpty()) bmp = withContext(Dispatchers.IO) {
+            runCatching { URL(url).openStream().use { BitmapFactory.decodeStream(it) }?.asImageBitmap() }.getOrNull()
+        }
+    }
+    val b = bmp
+    if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop)
+    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Text("▶") }
 }
