@@ -49,18 +49,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
-import androidx.mediarouter.app.MediaRouteButton
-import com.google.android.gms.cast.CastMediaControlIntent
-import com.google.android.gms.cast.MediaInfo
-import com.google.android.gms.cast.MediaLoadRequestData
-import com.google.android.gms.cast.MediaMetadata
-import com.google.android.gms.cast.MediaSeekOptions
-import com.google.android.gms.cast.framework.CastButtonFactory
-import com.google.android.gms.cast.framework.CastContext
-import com.google.android.gms.cast.framework.CastOptions
-import com.google.android.gms.cast.framework.CastSession
-import com.google.android.gms.cast.framework.OptionsProvider
-import com.google.android.gms.cast.framework.SessionProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -76,6 +64,16 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import kotlinx.coroutines.launch
+import android.net.wifi.WifiManager
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.SocketTimeoutException
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -86,6 +84,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 10", listOf("Transmissão para a TV por DLNA, como o BubbleUPnP", "Séries em grade com capas grandes", "Botão Ver capa na página do filme"), listOf("Transmissão por Chromecast")),
     Rel("Versão 9", listOf("Backup e restauração da lista", "Importar pasta inteira da série", "Capas e sinopses automáticas (TMDB)", "Aba Novidades virou Ajustes"), listOf()),
     Rel("Versão 8", listOf("Capas e miniaturas com mais qualidade"), listOf()),
     Rel("Versão 7", listOf("Filmes em grade com capas grandes", "Toque na capa para abrir o filme", "Interface sem emojis"), listOf("Aba YouTube e login Google")),
@@ -193,6 +192,7 @@ fun App(store: Store, act: FragmentActivity) {
 
     val scope = rememberCoroutineScope()
     var treeMode by remember { mutableStateOf("") }
+    var castDev by remember { mutableStateOf<Dev?>(null) }
     var pending by remember { mutableStateOf<JSONObject?>(null) }
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_LONG).show()
 
@@ -281,12 +281,18 @@ fun App(store: Store, act: FragmentActivity) {
         }
     }
 
+    // Mantém a tela ligada enquanto transmite (o celular serve o vídeo para a TV)
+    DisposableEffect(castDev != null) {
+        if (castDev != null) act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+
     val cur = playing
     val sel = selected
     val sh = shows.find { it.name == showSel }
     val se = seasonSel
     when {
-        cur != null -> Player(cur, store, act) { playing = null }
+        cur != null -> Player(cur, store, act, castDev, { playing = null }, { castDev = null; playing = null })
         sel != null -> Detail(
             sel,
             onPlay = { playing = sel },
@@ -294,6 +300,8 @@ fun App(store: Store, act: FragmentActivity) {
             onSub = { subPick.launch(arrayOf("*/*")) },
             onSave = { upd(sel, it) },
             onAuto = { autoMovie(sel) },
+            castName = castDev?.name,
+            onCast = { if (castDev == null) dialog = "cast" else castDev = null },
             onDel = { saveLib(lib.filter { !(it.uri == sel.uri && it.show == sel.show && it.season == sel.season) }); selected = null },
             onBack = { selected = null }
         )
@@ -315,6 +323,7 @@ fun App(store: Store, act: FragmentActivity) {
             onCover = { onCover = { c -> updShow(sh, sh.copy(cover = c)) }; coverPick.launch(arrayOf("image/*")) },
             onBio = { updShow(sh, sh.copy(bio = it)) },
             onAuto = { autoShow(sh) },
+            onDel = { delShow = sh },
             onBack = { showSel = null }
         )
         else -> Scaffold(floatingActionButton = {
@@ -339,16 +348,18 @@ fun App(store: Store, act: FragmentActivity) {
                             }
                         }
                     }
-                    1 -> LazyColumn {
-                        item { Button(onClick = { treeMode = "series"; treePick.launch(null) }, modifier = Modifier.padding(12.dp)) { Text("Importar pasta inteira") } }
-                        items(shows) { s ->
-                            Row(Modifier.fillMaxWidth().clickable { showSel = s.name }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Cover(s.cover, Modifier.size(64.dp, 96.dp).clip(RoundedCornerShape(8.dp)))
-                                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                                    Text(s.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Text("${s.seasons.size} temporada(s)", style = MaterialTheme.typography.bodySmall)
-                                }
-                                TextButton(onClick = { delShow = s }) { Text("Remover") }
+                    1 -> LazyVerticalGrid(
+                        GridCells.Fixed(2), contentPadding = PaddingValues(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Button(onClick = { treeMode = "series"; treePick.launch(null) }) { Text("Importar pasta inteira") }
+                        }
+                        items(shows) { sw ->
+                            Column(Modifier.clickable { showSel = sw.name }) {
+                                Cover(sw.cover, Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(12.dp)), lib.firstOrNull { it.show == sw.name }?.uri ?: "")
+                                Text(sw.name, Modifier.padding(top = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text("${sw.seasons.size} temporada(s)", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
@@ -366,10 +377,11 @@ fun App(store: Store, act: FragmentActivity) {
         if (n.isNotBlank() && n.trim() !in sh.seasons) updShow(sh, sh.copy(seasons = sh.seasons + n.trim()))
         dialog = ""
     }
+    if (dialog == "cast") DevicePicker({ castDev = it; dialog = ""; playing = selected }, { dialog = "" })
     delShow?.let { d ->
         AlertDialog(
             onDismissRequest = { delShow = null },
-            confirmButton = { TextButton(onClick = { saveShows(shows - d); saveLib(lib.filter { it.show != d.name }); delShow = null }) { Text("Remover") } },
+            confirmButton = { TextButton(onClick = { saveShows(shows - d); saveLib(lib.filter { it.show != d.name }); delShow = null; showSel = null; seasonSel = null }) { Text("Remover") } },
             dismissButton = { TextButton(onClick = { delShow = null }) { Text("Cancelar") } },
             title = { Text("Remover ${d.name}?") },
             text = { Text("Remove a série e as temporadas do app. Os arquivos continuam no celular.") }
@@ -378,7 +390,7 @@ fun App(store: Store, act: FragmentActivity) {
 }
 
 @Composable
-fun Cover(uri: String, mod: Modifier, video: String = "") {
+fun Cover(uri: String, mod: Modifier, video: String = "", fit: Boolean = false) {
     val ctx = LocalContext.current
     val bmp = remember(uri) {
         if (uri.isEmpty()) null else runCatching {
@@ -392,7 +404,7 @@ fun Cover(uri: String, mod: Modifier, video: String = "") {
             }?.asImageBitmap()
         }.getOrNull()
     }
-    if (bmp != null) Image(bmp, null, mod, contentScale = ContentScale.Crop, filterQuality = FilterQuality.High)
+    if (bmp != null) Image(bmp, null, mod, contentScale = if (fit) ContentScale.Fit else ContentScale.Crop, filterQuality = FilterQuality.High)
     else if (video.isNotEmpty()) Thumb(video, mod)
     else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant))
 }
@@ -425,7 +437,7 @@ fun TextDialog(title: String, initial: String, lines: Int, onDismiss: () -> Unit
 @Composable
 fun ShowScreen(
     sh: Show, eps: List<Item>, onSeason: (String) -> Unit, onAddSeason: () -> Unit, onDelSeason: (String) -> Unit,
-    onCover: () -> Unit, onBio: (String) -> Unit, onAuto: () -> Unit, onBack: () -> Unit
+    onCover: () -> Unit, onBio: (String) -> Unit, onAuto: () -> Unit, onDel: () -> Unit, onBack: () -> Unit
 ) {
     var edit by remember { mutableStateOf(false) }
     BackHandler { onBack() }
@@ -433,7 +445,7 @@ fun ShowScreen(
         item {
             Column {
                 TextButton(onClick = onBack) { Text("Voltar") }
-                Cover(sh.cover, Modifier.fillMaxWidth().height(260.dp).clip(RoundedCornerShape(12.dp)).clickable { onCover() })
+                Cover(sh.cover, Modifier.fillMaxWidth().height(420.dp).clip(RoundedCornerShape(12.dp)).clickable { onCover() })
                 Spacer(Modifier.height(12.dp))
                 Text(sh.name, style = MaterialTheme.typography.headlineSmall)
                 Text(if (sh.bio.isEmpty()) "Sem descrição." else sh.bio, Modifier.padding(vertical = 8.dp))
@@ -453,6 +465,7 @@ fun ShowScreen(
             }
         }
         item { Button(onClick = onAddSeason, modifier = Modifier.padding(top = 12.dp)) { Text("+ Temporada") } }
+        item { TextButton(onClick = onDel, modifier = Modifier.padding(top = 8.dp)) { Text("Remover série") } }
     }
     if (edit) TextDialog("Descrição", sh.bio, 3, { edit = false }) { onBio(it); edit = false }
 }
@@ -484,9 +497,10 @@ fun Novidades() {
 }
 
 @Composable
-fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onDel: () -> Unit, onAuto: () -> Unit, onBack: () -> Unit) {
+fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onDel: () -> Unit, onAuto: () -> Unit, castName: String?, onCast: () -> Unit, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var edit by remember { mutableStateOf(false) }
+    var view by remember { mutableStateOf(false) }
     BackHandler { onBack() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
         TextButton(onClick = onBack) { Text("Voltar") }
@@ -496,10 +510,10 @@ fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, 
         Text(m.title, style = MaterialTheme.typography.headlineSmall)
         Text(if (m.bio.isEmpty()) "Sem descrição. Toque em Editar para escrever." else m.bio, Modifier.padding(vertical = 12.dp))
         Button(onClick = onPlay, modifier = Modifier.fillMaxWidth()) { Text("Assistir") }
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Transmitir para a TV", Modifier.weight(1f))
-            AndroidView(factory = { c -> MediaRouteButton(c).also { b -> runCatching { CastButtonFactory.setUpMediaRouteButton(c, b) } } }, modifier = Modifier.size(48.dp))
+        OutlinedButton(onClick = onCast, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            Text(if (castName == null) "Transmitir para a TV" else "Transmitindo para $castName (toque para parar)")
         }
+        if (m.tab == 0) OutlinedButton(onClick = { view = true }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Ver capa") }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (m.tab == 0) OutlinedButton(onClick = onCover, modifier = Modifier.weight(1f)) { Text("Capa") }
             OutlinedButton(onClick = onSub, modifier = Modifier.weight(1f)) { Text(if (m.sub.isEmpty()) "Legenda" else "Legenda (ok)") }
@@ -508,6 +522,7 @@ fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, 
         if (m.tab == 0) OutlinedButton(onClick = onAuto, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Buscar capa e sinopse") }
         TextButton(onClick = onDel, modifier = Modifier.padding(top = 8.dp)) { Text("Remover da lista") }
     }
+    if (view) CoverViewer(m) { view = false }
     if (edit) {
         var t by remember { mutableStateOf(m.title) }
         var b by remember { mutableStateOf(m.bio) }
@@ -577,13 +592,6 @@ fun LocalPlayer(m: Item, store: Store, act: FragmentActivity, onBack: () -> Unit
     }
 }
 
-@Composable
-fun Player(m: Item, store: Store, act: FragmentActivity, onBack: () -> Unit) {
-    val ctx = LocalContext.current
-    val sess = remember { runCatching { CastContext.getSharedInstance(ctx).sessionManager.currentCastSession }.getOrNull() }
-    if (sess != null && sess.isConnected) CastRemote(m, store, act, sess, onBack) else LocalPlayer(m, store, act, onBack)
-}
-
 // Miniatura: uma cena do vídeo (20% do tempo), guardada em cache
 @Composable
 fun Thumb(uri: String, mod: Modifier) {
@@ -613,54 +621,200 @@ fun frameOf(c: Context, uri: String): Bitmap? {
 }
 
 @Composable
-fun CastRemote(m: Item, store: Store, act: FragmentActivity, sess: CastSession, onBack: () -> Unit) {
+fun Player(m: Item, store: Store, act: FragmentActivity, dev: Dev?, onBack: () -> Unit, onStop: () -> Unit) {
+    if (dev != null) CastRemote(m, store, dev, onBack, onStop) else LocalPlayer(m, store, act, onBack)
+}
+
+data class Dev(val name: String, val ctl: String)
+
+fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+fun hms(s: Long): String = "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+fun parseHms(t: String?): Long {
+    val p = (t ?: "").split(":")
+    return if (p.size == 3) (p[0].toLongOrNull() ?: 0L) * 3600 + (p[1].toLongOrNull() ?: 0L) * 60 + (p[2].substringBefore('.').toLongOrNull() ?: 0L) else 0L
+}
+fun mimeFor(n: String) = when (n.substringAfterLast('.').lowercase()) {
+    "mp4", "m4v" -> "video/mp4"
+    "mkv" -> "video/x-matroska"
+    "avi" -> "video/x-msvideo"
+    "mov" -> "video/quicktime"
+    else -> "video/mp4"
+}
+fun rawName(c: Context, u: Uri): String =
+    c.contentResolver.query(u, null, null, null, null)?.use {
+        if (it.moveToFirst()) it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null
+    } ?: "video.mp4"
+
+fun didl(title: String, url: String, type: String) =
+    "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">" +
+    "<item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>${esc(title)}</dc:title><upnp:class>object.item.videoItem</upnp:class>" +
+    "<res protocolInfo=\"http-get:*:$type:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">${esc(url)}</res></item></DIDL-Lite>"
+
+// Controle da TV por UPnP/DLNA (AVTransport), como o BubbleUPnP
+fun dlnaSoap(ctl: String, action: String, args: String): String {
+    val body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
+        "<s:Body><u:$action xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"><InstanceID>0</InstanceID>$args</u:$action></s:Body></s:Envelope>"
+    val cn = URL(ctl).openConnection() as HttpURLConnection
+    cn.requestMethod = "POST"
+    cn.doOutput = true
+    cn.connectTimeout = 5000
+    cn.readTimeout = 8000
+    cn.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
+    cn.setRequestProperty("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#$action\"")
+    cn.outputStream.use { it.write(body.toByteArray()) }
+    val code = cn.responseCode
+    val txt = (if (code in 200..299) cn.inputStream else cn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+    if (code !in 200..299) error("HTTP $code")
+    return txt
+}
+
+// Procura TVs e caixas de som na rede (SSDP)
+fun discover(c: Context): List<Dev> {
+    val wm = c.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    val lock = wm.createMulticastLock("dlna")
+    lock.setReferenceCounted(false)
+    lock.acquire()
+    val locs = LinkedHashSet<String>()
+    try {
+        val msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n".toByteArray()
+        val grp = InetAddress.getByName("239.255.255.250")
+        val sk = DatagramSocket()
+        sk.soTimeout = 500
+        val end = System.currentTimeMillis() + 4000
+        var last = 0L
+        val buf = ByteArray(4096)
+        while (System.currentTimeMillis() < end) {
+            if (System.currentTimeMillis() - last > 1500) {
+                sk.send(DatagramPacket(msg, msg.size, grp, 1900))
+                last = System.currentTimeMillis()
+            }
+            try {
+                val p = DatagramPacket(buf, buf.size)
+                sk.receive(p)
+                Regex("(?i)location:\\s*(\\S+)").find(String(p.data, 0, p.length, Charsets.UTF_8))?.groupValues?.get(1)?.let { locs.add(it) }
+            } catch (e: SocketTimeoutException) { }
+        }
+        sk.close()
+    } finally { lock.release() }
+    val out = ArrayList<Dev>()
+    for (l in locs) {
+        runCatching {
+            val cn = URL(l).openConnection() as HttpURLConnection
+            cn.connectTimeout = 3000
+            cn.readTimeout = 3000
+            val xml = cn.inputStream.bufferedReader().use { it.readText() }
+            val ctl = Regex("<service>.*?AVTransport.*?<controlURL>(.*?)</controlURL>", RegexOption.DOT_MATCHES_ALL).find(xml)?.groupValues?.get(1)
+            val name = Regex("<friendlyName>(.*?)</friendlyName>").find(xml)?.groupValues?.get(1) ?: "TV"
+            if (ctl != null) {
+                val full = URL(URL(l), ctl).toString()
+                if (out.none { it.ctl == full }) out += Dev(name, full)
+            }
+        }
+    }
+    return out
+}
+
+@Composable
+fun DevicePicker(onPick: (Dev) -> Unit, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
-    val client = sess.remoteMediaClient
-    var msg by remember { mutableStateOf("Conectando à TV…") }
+    var devs by remember { mutableStateOf<List<Dev>>(emptyList()) }
+    var busy by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        devs = withContext(Dispatchers.IO) { runCatching { discover(ctx) }.getOrDefault(emptyList()) }
+        busy = false
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+        title = { Text("Transmitir para") },
+        text = {
+            Column {
+                if (busy) Text("Procurando TVs na rede...")
+                else if (devs.isEmpty()) Text("Nenhuma TV encontrada. Confira se o celular e a TV estão no mesmo Wi-Fi e se a TV está ligada.")
+                devs.forEach { d -> TextButton(onClick = { onPick(d) }) { Text(d.name) } }
+            }
+        }
+    )
+}
+
+@Composable
+fun CastRemote(m: Item, store: Store, dev: Dev, onBack: () -> Unit, onStop: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var msg by remember { mutableStateOf("Conectando à TV...") }
+    var pos by remember { mutableStateOf(0L) }
+    var dur by remember { mutableStateOf(0L) }
+    var isPlay by remember { mutableStateOf(true) }
     BackHandler { onBack() }
+
+    fun send(action: String, args: String) {
+        scope.launch(Dispatchers.IO) { runCatching { dlnaSoap(dev.ctl, action, args) } }
+    }
+    fun seek(t: Long) = send("Seek", "<Unit>REL_TIME</Unit><Target>${hms(t)}</Target>")
+
     LaunchedEffect(m.uri) {
         val u = Uri.parse(m.uri)
-        val url = withContext(Dispatchers.IO) { FileServer.url(ctx, u) }
-        if (url == null || client == null) { msg = "Não consegui conectar. Confira o Wi-Fi."; return@LaunchedEffect }
-        val md = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE)
-        md.putString(MediaMetadata.KEY_TITLE, m.title)
-        val info = MediaInfo.Builder(url).setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
-            .setContentType(ctx.contentResolver.getType(u) ?: "video/mp4").setMetadata(md).build()
-        client.load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).setCurrentTime(store.pos(m.uri)).build())
-        msg = "Transmitindo para ${sess.castDevice?.friendlyName ?: "a TV"}"
-    }
-    DisposableEffect(Unit) {
-        act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose {
-            act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            runCatching { client?.let { store.setPos(m.uri, it.approximateStreamPosition) } }
+        val name = withContext(Dispatchers.IO) { runCatching { rawName(ctx, u) }.getOrDefault("video.mp4") }
+        val url = withContext(Dispatchers.IO) { FileServer.url(ctx, u, name.substringAfterLast('.', "mp4")) }
+        if (url == null) { msg = "Sem Wi-Fi. Conecte o celular na mesma rede da TV."; return@LaunchedEffect }
+        val r = withContext(Dispatchers.IO) {
+            runCatching {
+                dlnaSoap(dev.ctl, "SetAVTransportURI", "<CurrentURI>${esc(url)}</CurrentURI><CurrentURIMetaData>${esc(didl(m.title, url, mimeFor(name)))}</CurrentURIMetaData>")
+                Thread.sleep(600)
+                dlnaSoap(dev.ctl, "Play", "<Speed>1</Speed>")
+            }
+        }
+        if (r.isFailure) { msg = "A TV recusou o vídeo (${r.exceptionOrNull()?.message})"; return@LaunchedEffect }
+        msg = "Transmitindo para ${dev.name}"
+        val start = store.pos(m.uri) / 1000
+        if (start > 5) {
+            delay(2500)
+            withContext(Dispatchers.IO) { runCatching { dlnaSoap(dev.ctl, "Seek", "<Unit>REL_TIME</Unit><Target>${hms(start)}</Target>") } }
+        }
+        while (true) {
+            delay(1500)
+            val info = withContext(Dispatchers.IO) { runCatching { dlnaSoap(dev.ctl, "GetPositionInfo", "") }.getOrNull() } ?: continue
+            pos = parseHms(Regex("<RelTime>(.*?)</RelTime>").find(info)?.groupValues?.get(1))
+            dur = parseHms(Regex("<TrackDuration>(.*?)</TrackDuration>").find(info)?.groupValues?.get(1))
+            if (pos > 0) store.setPos(m.uri, pos * 1000)
         }
     }
-    fun seek(d: Long) {
-        client?.let { it.seek(MediaSeekOptions.Builder().setPosition(maxOf(0L, it.approximateStreamPosition + d)).build()) }
-    }
+
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(m.title, style = MaterialTheme.typography.headlineSmall)
-        Text(msg, Modifier.padding(vertical = 16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { seek(-10_000) }) { Text("−10 s") }
-            Button(onClick = { client?.togglePlayback() }) { Text("Play/Pausa") }
-            OutlinedButton(onClick = { seek(10_000) }) { Text("+10 s") }
+        Text(msg, Modifier.padding(vertical = 12.dp))
+        Slider(value = pos.toFloat(), onValueChange = { pos = it.toLong() }, onValueChangeFinished = { seek(pos) }, valueRange = 0f..maxOf(dur, 1L).toFloat())
+        Text("${hms(pos)} / ${hms(dur)}")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 12.dp)) {
+            OutlinedButton(onClick = { seek(maxOf(0L, pos - 10)) }) { Text("-10 s") }
+            Button(onClick = {
+                isPlay = !isPlay
+                if (isPlay) send("Play", "<Speed>1</Speed>") else send("Pause", "")
+            }) { Text(if (isPlay) "Pausar" else "Continuar") }
+            OutlinedButton(onClick = { seek(pos + 10) }) { Text("+10 s") }
         }
-        TextButton(onClick = {
-            runCatching { CastContext.getSharedInstance(ctx).sessionManager.endCurrentSession(true) }
-            onBack()
-        }) { Text("Parar transmissão") }
+        TextButton(onClick = { Thread { runCatching { dlnaSoap(dev.ctl, "Stop", "") } }.start(); onStop() }) { Text("Parar transmissão") }
+        TextButton(onClick = onBack) { Text("Voltar (a transmissão continua)") }
     }
 }
 
-// Servidor local: a TV busca o vídeo no celular pelo Wi-Fi (com suporte a avançar/voltar)
+@Composable
+fun CoverViewer(m: Item, onClose: () -> Unit) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black).clickable { onClose() }) {
+            Cover(m.cover, Modifier.fillMaxSize(), m.uri, true)
+        }
+    }
+}
+
+// Servidor local: a TV busca o vídeo no celular pelo Wi-Fi (com avançar/voltar)
 object FileServer {
     private var ss: ServerSocket? = null
     private var cr: android.content.ContentResolver? = null
     private var cur: Uri? = null
 
-    fun url(ctx: Context, u: Uri): String? {
+    fun url(ctx: Context, u: Uri, ext: String): String? {
         cr = ctx.applicationContext.contentResolver
         cur = u
         if (ss == null) {
@@ -675,7 +829,7 @@ object FileServer {
         }
         val ip = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
             .firstOrNull { !it.isLoopbackAddress && it is Inet4Address && it.isSiteLocalAddress }?.hostAddress ?: return null
-        return "http://$ip:${ss!!.localPort}/video"
+        return "http://$ip:${ss!!.localPort}/video.$ext"
     }
 
     private fun handle(s: Socket) {
@@ -700,10 +854,11 @@ object FileServer {
             else if (b.isNotEmpty()) start = maxOf(0L, size - b.toLong())
         }
         val len = end - start + 1
-        val type = cr?.getType(u) ?: "video/mp4"
+        val type = mimeFor(req.split(" ").getOrNull(1) ?: "")
         val head = "HTTP/1.1 " + (if (m != null) "206 Partial Content" else "200 OK") + "\r\n" +
             "Content-Type: $type\r\nAccept-Ranges: bytes\r\nContent-Length: $len\r\n" +
             (if (m != null) "Content-Range: bytes $start-$end/$size\r\n" else "") +
+            "transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
             "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
         val out = s.getOutputStream()
         out.write(head.toByteArray())
@@ -723,12 +878,6 @@ object FileServer {
         out.flush()
         pfd.close()
     }
-}
-
-class CastOptionsProvider : OptionsProvider {
-    override fun getCastOptions(c: Context): CastOptions =
-        CastOptions.Builder().setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID).build()
-    override fun getAdditionalSessionProviders(c: Context): List<SessionProvider>? = null
 }
 
 data class F(val dir: String, val name: String, val uri: Uri, val mime: String)
