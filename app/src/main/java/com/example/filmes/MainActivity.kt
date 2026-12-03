@@ -84,6 +84,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 11", listOf("Sinopses dos episódios das séries (TMDB)", "Aba Descobrir: pesquisar filmes e séries, lista Quero ver e onde assistir no Brasil"), listOf()),
     Rel("Versão 10", listOf("Transmissão para a TV por DLNA, como o BubbleUPnP", "Séries em grade com capas grandes", "Botão Ver capa na página do filme"), listOf("Transmissão por Chromecast")),
     Rel("Versão 9", listOf("Backup e restauração da lista", "Importar pasta inteira da série", "Capas e sinopses automáticas (TMDB)", "Aba Novidades virou Ajustes"), listOf()),
     Rel("Versão 8", listOf("Capas e miniaturas com mais qualidade"), listOf()),
@@ -126,6 +127,18 @@ class Store(ctx: Context) {
     var tmdb: String
         get() = p.getString("tmdb", "") ?: ""
         set(v) { p.edit().putString("tmdb", v.trim()).apply() }
+    fun loadWish(): List<Wish> {
+        val a = JSONArray(p.getString("wish", "[]"))
+        return (0 until a.length()).map {
+            val o = a.getJSONObject(it)
+            Wish(o.getInt("i"), o.getBoolean("v"), o.getString("t"), o.optString("y"), o.optString("p"), o.optString("b"))
+        }
+    }
+    fun saveWish(l: List<Wish>) {
+        val a = JSONArray()
+        l.forEach { a.put(JSONObject().put("i", it.id).put("v", it.tv).put("t", it.title).put("y", it.year).put("p", it.poster).put("b", it.bio)) }
+        p.edit().putString("wish", a.toString()).apply()
+    }
     fun pos(u: String): Long = p.getLong("p_$u", 0L)
     fun setPos(u: String, v: Long) = p.edit().putLong("p_$u", v).apply()
 }
@@ -193,6 +206,11 @@ fun App(store: Store, act: FragmentActivity) {
     val scope = rememberCoroutineScope()
     var treeMode by remember { mutableStateOf("") }
     var castDev by remember { mutableStateOf<Dev?>(null) }
+    var wish by remember { mutableStateOf(store.loadWish()) }
+    var disc by remember { mutableStateOf<Wish?>(null) }
+    var dq by remember { mutableStateOf("") }
+    var dres by remember { mutableStateOf<List<Wish>>(emptyList()) }
+    var dmsg by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<JSONObject?>(null) }
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_LONG).show()
 
@@ -281,6 +299,31 @@ fun App(store: Store, act: FragmentActivity) {
         }
     }
 
+    fun saveWish(l: List<Wish>) { wish = l; store.saveWish(l) }
+    fun discoverSearch() {
+        if (store.tmdb.isEmpty()) { dmsg = "Cole a chave do TMDB na aba Ajustes."; return }
+        if (dq.isBlank()) return
+        dmsg = "Buscando..."
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { tmdbSearch(store.tmdb, dq.trim()) } }
+            r.onSuccess { dres = it; dmsg = if (it.isEmpty()) "Nada encontrado." else "" }
+            r.onFailure { dmsg = "Erro de rede ou chave inválida." }
+        }
+    }
+    fun autoEpisodes(sh: Show) {
+        if (store.tmdb.isEmpty()) { toast("Cole a chave do TMDB em Ajustes"); return }
+        scope.launch {
+            toast("Buscando sinopses...")
+            val r = withContext(Dispatchers.IO) { runCatching { tmdbEpisodes(store.tmdb, sh, lib.filter { it.show == sh.name }) } }
+            val m = r.getOrNull()
+            if (m == null) toast("Erro de rede ou chave inválida")
+            else {
+                saveLib(lib.map { x -> if (x.show == sh.name && x.bio.isEmpty() && m.containsKey(x.uri)) x.copy(bio = m[x.uri] ?: "") else x })
+                toast("Sinopses carregadas: ${m.size}")
+            }
+        }
+    }
+
     // Mantém a tela ligada enquanto transmite (o celular serve o vídeo para a TV)
     DisposableEffect(castDev != null) {
         if (castDev != null) act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -288,11 +331,14 @@ fun App(store: Store, act: FragmentActivity) {
     }
 
     val cur = playing
+    val dd = disc
     val sel = selected
     val sh = shows.find { it.name == showSel }
     val se = seasonSel
     when {
         cur != null -> Player(cur, store, act, castDev, { playing = null }, { castDev = null; playing = null })
+        dd != null -> DiscoverDetail(dd, wish.any { it.id == dd.id && it.tv == dd.tv }, store.tmdb,
+            { saveWish(wish + dd) }, { saveWish(wish.filter { !(it.id == dd.id && it.tv == dd.tv) }) }, { disc = null })
         sel != null -> Detail(
             sel,
             onPlay = { playing = sel },
@@ -323,6 +369,7 @@ fun App(store: Store, act: FragmentActivity) {
             onCover = { onCover = { c -> updShow(sh, sh.copy(cover = c)) }; coverPick.launch(arrayOf("image/*")) },
             onBio = { updShow(sh, sh.copy(bio = it)) },
             onAuto = { autoShow(sh) },
+            onEps = { autoEpisodes(sh) },
             onDel = { delShow = sh },
             onBack = { showSel = null }
         )
@@ -332,7 +379,7 @@ fun App(store: Store, act: FragmentActivity) {
         }) { pad ->
             Column(Modifier.padding(pad)) {
                 TabRow(selectedTabIndex = tab) {
-                    listOf("Filmes", "Séries", "Ajustes").forEachIndexed { i, n ->
+                    listOf("Filmes", "Séries", "Descobrir", "Ajustes").forEachIndexed { i, n ->
                         Tab(selected = tab == i, onClick = { tab = i }, text = { Text(n) })
                     }
                 }
@@ -363,6 +410,7 @@ fun App(store: Store, act: FragmentActivity) {
                             }
                         }
                     }
+                    2 -> Descobrir(dq, { dq = it }, dres, dmsg, wish, { discoverSearch() }, { disc = it })
                     else -> Ajustes(store, { exportPick.launch("meus-filmes-backup.json") }, { importPick.launch(arrayOf("*/*")) }, { autoAll() })
                 }
             }
@@ -437,7 +485,7 @@ fun TextDialog(title: String, initial: String, lines: Int, onDismiss: () -> Unit
 @Composable
 fun ShowScreen(
     sh: Show, eps: List<Item>, onSeason: (String) -> Unit, onAddSeason: () -> Unit, onDelSeason: (String) -> Unit,
-    onCover: () -> Unit, onBio: (String) -> Unit, onAuto: () -> Unit, onDel: () -> Unit, onBack: () -> Unit
+    onCover: () -> Unit, onBio: (String) -> Unit, onAuto: () -> Unit, onEps: () -> Unit, onDel: () -> Unit, onBack: () -> Unit
 ) {
     var edit by remember { mutableStateOf(false) }
     BackHandler { onBack() }
@@ -454,6 +502,7 @@ fun ShowScreen(
                     OutlinedButton(onClick = { edit = true }) { Text("Descrição") }
                     OutlinedButton(onClick = onAuto) { Text("Buscar auto") }
                 }
+                OutlinedButton(onClick = onEps, modifier = Modifier.padding(top = 8.dp)) { Text("Sinopses dos episódios") }
                 Text("Temporadas", Modifier.padding(top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleMedium)
             }
         }
@@ -1047,5 +1096,129 @@ fun Ajustes(store: Store, onExport: () -> Unit, onImport: () -> Unit, onAll: () 
                 r.saiu.forEach { Text("−  $it", color = MaterialTheme.colorScheme.error) }
             }
         }
+    }
+}
+
+data class Wish(val id: Int, val tv: Boolean, val title: String, val year: String, val poster: String, val bio: String)
+
+fun posterUrl(w: Wish, size: String) = if (w.poster.isEmpty()) "" else "https://image.tmdb.org/t/p/$size${w.poster}"
+
+fun tmdbSearch(key: String, q: String): List<Wish> {
+    val r = getJson("https://api.themoviedb.org/3/search/multi?api_key=$key&language=pt-BR&query=${URLEncoder.encode(q, "UTF-8")}").getJSONArray("results")
+    val out = ArrayList<Wish>()
+    for (i in 0 until r.length()) {
+        val o = r.getJSONObject(i)
+        val mt = o.optString("media_type")
+        if (mt != "movie" && mt != "tv") continue
+        val tv = mt == "tv"
+        val pp = o.optString("poster_path")
+        val date = if (tv) o.optString("first_air_date") else o.optString("release_date")
+        out += Wish(o.getInt("id"), tv, o.optString(if (tv) "name" else "title"), date.take(4), if (pp == "null") "" else pp, o.optString("overview"))
+    }
+    return out
+}
+
+// Onde o título está disponível legalmente no Brasil (dados JustWatch via TMDB)
+fun tmdbProviders(key: String, w: Wish): String {
+    val none = "Não encontrei esse título em serviços do Brasil."
+    val br = getJson("https://api.themoviedb.org/3/${if (w.tv) "tv" else "movie"}/${w.id}/watch/providers?api_key=$key")
+        .getJSONObject("results").optJSONObject("BR") ?: return none
+    fun names(k: String): String {
+        val a = br.optJSONArray(k) ?: return ""
+        return (0 until a.length()).joinToString(", ") { a.getJSONObject(it).getString("provider_name") }
+    }
+    val parts = listOf("Assinatura" to names("flatrate"), "Aluguel" to names("rent"), "Compra" to names("buy")).filter { it.second.isNotEmpty() }
+    return if (parts.isEmpty()) none else parts.joinToString("\n") { "${it.first}: ${it.second}" }
+}
+
+fun numIn(s: String): Int? = (Regex("(?i)s\\d{1,2}[ ._-]?e(\\d{1,3})").find(s)?.groupValues?.get(1)
+    ?: Regex("(?i)\\be(\\d{1,3})\\b").find(s)?.groupValues?.get(1)
+    ?: Regex("(?i)\\d{1,2}x(\\d{1,3})").find(s)?.groupValues?.get(1)
+    ?: Regex("^\\s*(\\d{1,3})\\b").find(s)?.groupValues?.get(1))?.toIntOrNull()
+
+// Sinopses dos episódios: devolve mapa (uri do episódio -> sinopse)
+fun tmdbEpisodes(key: String, show: Show, eps: List<Item>): Map<String, String> {
+    val r = getJson("https://api.themoviedb.org/3/search/tv?api_key=$key&language=pt-BR&query=${URLEncoder.encode(cleanTitle(show.name).first, "UTF-8")}").getJSONArray("results")
+    if (r.length() == 0) return emptyMap()
+    val id = r.getJSONObject(0).getInt("id")
+    val out = HashMap<String, String>()
+    for (season in show.seasons) {
+        val sn = (Regex("(?i)(?:temporada|season|s)\\s*0*(\\d{1,2})").find(season)?.groupValues?.get(1)
+            ?: Regex("(\\d{1,2})").find(season)?.groupValues?.get(1))?.toIntOrNull() ?: continue
+        val js = runCatching { getJson("https://api.themoviedb.org/3/tv/$id/season/$sn?api_key=$key&language=pt-BR").getJSONArray("episodes") }.getOrNull() ?: continue
+        val byNum = HashMap<Int, String>()
+        for (i in 0 until js.length()) {
+            val e = js.getJSONObject(i)
+            byNum[e.getInt("episode_number")] = e.optString("overview")
+        }
+        eps.filter { it.season == season }.sortedBy { it.title }.forEachIndexed { idx, x ->
+            val txt = byNum[numIn(x.title) ?: (idx + 1)]
+            if (!txt.isNullOrEmpty()) out[x.uri] = txt
+        }
+    }
+    return out
+}
+
+@Composable
+fun UrlThumb(url: String, mod: Modifier) {
+    var bmp by remember(url) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(url) {
+        if (url.isNotEmpty()) bmp = withContext(Dispatchers.IO) {
+            runCatching { URL(url).openStream().use { BitmapFactory.decodeStream(it) }?.asImageBitmap() }.getOrNull()
+        }
+    }
+    val b = bmp
+    if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop, filterQuality = FilterQuality.High)
+    else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant))
+}
+
+@Composable
+fun WishRow(w: Wish, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable { onClick() }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        UrlThumb(posterUrl(w, "w342"), Modifier.size(64.dp, 96.dp).clip(RoundedCornerShape(8.dp)))
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(w.title + if (w.year.isNotEmpty()) " (${w.year})" else "", maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(if (w.tv) "Série" else "Filme", style = MaterialTheme.typography.bodySmall)
+            if (w.bio.isNotEmpty()) Text(w.bio, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+fun Descobrir(q: String, onQ: (String) -> Unit, res: List<Wish>, msg: String, wish: List<Wish>, onSearch: () -> Unit, onOpen: (Wish) -> Unit) {
+    LazyColumn {
+        item {
+            Column(Modifier.padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(q, onQ, singleLine = true, label = { Text("Pesquisar filme ou série") }, modifier = Modifier.weight(1f))
+                    Button(onClick = onSearch, modifier = Modifier.padding(start = 8.dp)) { Text("Buscar") }
+                }
+                if (msg.isNotEmpty()) Text(msg, Modifier.padding(top = 8.dp))
+            }
+        }
+        items(res) { w -> WishRow(w) { onOpen(w) } }
+        if (wish.isNotEmpty()) item { Text("Quero ver", Modifier.padding(12.dp), style = MaterialTheme.typography.titleMedium) }
+        items(wish) { w -> WishRow(w) { onOpen(w) } }
+    }
+}
+
+@Composable
+fun DiscoverDetail(w: Wish, saved: Boolean, key: String, onSave: () -> Unit, onRemove: () -> Unit, onBack: () -> Unit) {
+    var where by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    BackHandler { onBack() }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        TextButton(onClick = onBack) { Text("Voltar") }
+        UrlThumb(posterUrl(w, "w500"), Modifier.fillMaxWidth().height(420.dp).clip(RoundedCornerShape(12.dp)))
+        Text(w.title + if (w.year.isNotEmpty()) " (${w.year})" else "", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.headlineSmall)
+        Text(if (w.tv) "Série" else "Filme", style = MaterialTheme.typography.bodySmall)
+        Text(if (w.bio.isEmpty()) "Sem sinopse." else w.bio, Modifier.padding(vertical = 12.dp))
+        Button(onClick = if (saved) onRemove else onSave, modifier = Modifier.fillMaxWidth()) { Text(if (saved) "Remover de Quero ver" else "Salvar em Quero ver") }
+        OutlinedButton(onClick = {
+            where = "Buscando..."
+            scope.launch { where = withContext(Dispatchers.IO) { runCatching { tmdbProviders(key, w) }.getOrDefault("Erro de rede ou chave inválida.") } }
+        }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Onde assistir (Brasil)") }
+        if (where.isNotEmpty()) Text(where, Modifier.padding(top = 12.dp))
+        Text("Dados de streaming fornecidos por JustWatch, via TMDB.", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
     }
 }
