@@ -74,6 +74,22 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.delay
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.core.content.ContextCompat
+import androidx.media3.ui.AspectRatioFrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -84,7 +100,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
-    Rel("Versão 13", listOf("Aba Downloads: baixe vídeos do Internet Archive (domínio público e Creative Commons) com progresso, velocidade, pausar e remover"), listOf()),
+    Rel("Versão 13", listOf("Player: cadeado que bloqueia o toque, velocidade, formato da tela e toque duplo para voltar ou avançar 10 s", "Transmissão para a TV com a tela do celular apagada", "Volume da TV pelo app", "Filmes em coleção: escolha entre as partes 1, 2, 3, 4 e 5"), listOf()),
     Rel("Versão 12", listOf(), listOf("Aba Descobrir e lista Quero ver")),
     Rel("Versão 11", listOf("Sinopses dos episódios das séries (TMDB)", "Aba Descobrir: pesquisar filmes e séries, lista Quero ver e onde assistir no Brasil"), listOf()),
     Rel("Versão 10", listOf("Transmissão para a TV por DLNA, como o BubbleUPnP", "Séries em grade com capas grandes", "Botão Ver capa na página do filme"), listOf("Transmissão por Chromecast")),
@@ -196,7 +212,7 @@ fun App(store: Store, act: FragmentActivity) {
     val scope = rememberCoroutineScope()
     var treeMode by remember { mutableStateOf("") }
     var castDev by remember { mutableStateOf<Dev?>(null) }
-    val dl = rememberDownloads { saveLib(lib + it) }
+    var groupSel by remember { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf<JSONObject?>(null) }
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_LONG).show()
 
@@ -299,16 +315,23 @@ fun App(store: Store, act: FragmentActivity) {
         }
     }
 
-    // Mantém a tela ligada enquanto transmite (o celular serve o vídeo para a TV)
-    val keepOn = castDev != null || dl.running
-    DisposableEffect(keepOn) {
-        if (keepOn) act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose { act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    // Pede permissão de notificação (Android 13+) para o aviso da transmissão
+    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    fun askNotif() {
+        if (Build.VERSION.SDK_INT >= 33 && ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    // Serviço em primeiro plano: mantém a transmissão com a tela apagada
+    LaunchedEffect(castDev) {
+        val d = castDev
+        val si = Intent(ctx, CastService::class.java)
+        if (d != null) ContextCompat.startForegroundService(ctx, si.putExtra("name", d.name).putExtra("ctl", d.ctl)) else ctx.stopService(si)
     }
 
     val cur = playing
     val sel = selected
     val sh = shows.find { it.name == showSel }
+    val gs = groupSel?.let { k -> groupMovies(lib.filter { it.tab == 0 }).firstOrNull { it.name.lowercase() == k } }
     val se = seasonSel
     when {
         cur != null -> Player(cur, store, act, castDev, { playing = null }, { castDev = null; playing = null })
@@ -320,10 +343,11 @@ fun App(store: Store, act: FragmentActivity) {
             onSave = { upd(sel, it) },
             onAuto = { autoMovie(sel) },
             castName = castDev?.name,
-            onCast = { if (castDev == null) dialog = "cast" else castDev = null },
+            onCast = { if (castDev == null) { askNotif(); dialog = "cast" } else castDev = null },
             onDel = { saveLib(lib.filter { !(it.uri == sel.uri && it.show == sel.show && it.season == sel.season) }); selected = null },
             onBack = { selected = null }
         )
+        gs != null -> GroupScreen(gs.name, gs.movies, { selected = it }, { groupSel = null })
         sh != null && se != null -> SeasonScreen(
             sh, se, lib.filter { it.show == sh.name && it.season == se },
             onOpen = { selected = it },
@@ -352,7 +376,7 @@ fun App(store: Store, act: FragmentActivity) {
         }) { pad ->
             Column(Modifier.padding(pad)) {
                 TabRow(selectedTabIndex = tab) {
-                    listOf("Filmes", "Séries", "Downloads", "Ajustes").forEachIndexed { i, n ->
+                    listOf("Filmes", "Séries", "Ajustes").forEachIndexed { i, n ->
                         Tab(selected = tab == i, onClick = { tab = i }, text = { Text(n) })
                     }
                 }
@@ -361,10 +385,12 @@ fun App(store: Store, act: FragmentActivity) {
                         GridCells.Fixed(2), contentPadding = PaddingValues(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(lib.filter { it.tab == 0 }) { x ->
-                            Column(Modifier.clickable { selected = x }) {
+                        items(groupMovies(lib.filter { it.tab == 0 })) { g ->
+                            val x = g.movies.first().second
+                            Column(Modifier.clickable { if (g.movies.size > 1) groupSel = g.name.lowercase() else selected = x }) {
                                 Cover(x.cover, Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(12.dp)), x.uri)
-                                Text(x.title, Modifier.padding(top = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(if (g.movies.size > 1) g.name else x.title, Modifier.padding(top = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (g.movies.size > 1) Text("${g.movies.size} filmes", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
@@ -383,7 +409,6 @@ fun App(store: Store, act: FragmentActivity) {
                             }
                         }
                     }
-                    2 -> DownloadsTab(dl)
                     else -> Ajustes(store, { exportPick.launch("meus-filmes-backup.json") }, { importPick.launch(arrayOf("*/*")) }, { autoAll() })
                 }
             }
@@ -600,17 +625,68 @@ fun LocalPlayer(m: Item, store: Store, act: FragmentActivity, onBack: () -> Unit
             exo.release()
         }
     }
+    var locked by remember { mutableStateOf(false) }
+    var showUnlock by remember { mutableStateOf(false) }
+    var ctrl by remember { mutableStateOf(true) }
+    var speed by remember { mutableStateOf(1f) }
+    var mode by remember { mutableIntStateOf(0) }
+    var pv by remember { mutableStateOf<PlayerView?>(null) }
+    val modes = listOf(
+        AspectRatioFrameLayout.RESIZE_MODE_FIT to "Ajustar",
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Preencher",
+        AspectRatioFrameLayout.RESIZE_MODE_FILL to "Esticar"
+    )
+    val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+    LaunchedEffect(showUnlock) { if (showUnlock) { delay(3000); showUnlock = false } }
+    BackHandler(locked) { showUnlock = true }
     Box(Modifier.fillMaxSize()) {
-        AndroidView(factory = {
-            PlayerView(it).apply {
-                player = exo
-                keepScreenOn = true
-                setShowSubtitleButton(true)
-                setShowRewindButton(true)
-                setShowFastForwardButton(true)
-                setControllerShowTimeoutMs(3000)
+        AndroidView(
+            factory = {
+                PlayerView(it).apply {
+                    player = exo
+                    keepScreenOn = true
+                    setShowSubtitleButton(true)
+                    setShowRewindButton(true)
+                    setShowFastForwardButton(true)
+                    setControllerShowTimeoutMs(3000)
+                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { v -> ctrl = v == android.view.View.VISIBLE })
+                    pv = this
+                }
+            },
+            update = { it.useController = !locked; it.resizeMode = modes[mode].first },
+            modifier = Modifier.fillMaxSize()
+        )
+        if (!locked) {
+            // Toque duplo nas laterais: voltar ou avançar 10 s. Toque simples mostra ou esconde os controles.
+            Row(Modifier.fillMaxSize().padding(top = 64.dp, bottom = 110.dp)) {
+                Box(Modifier.weight(1f).fillMaxHeight().pointerInput(Unit) {
+                    detectTapGestures(
+                        onDoubleTap = { exo.seekTo(maxOf(0L, exo.currentPosition - 10_000)) },
+                        onTap = { pv?.let { v -> if (v.isControllerFullyVisible) v.hideController() else v.showController() } }
+                    )
+                })
+                Spacer(Modifier.weight(1.2f))
+                Box(Modifier.weight(1f).fillMaxHeight().pointerInput(Unit) {
+                    detectTapGestures(
+                        onDoubleTap = { exo.seekTo(exo.currentPosition + 10_000) },
+                        onTap = { pv?.let { v -> if (v.isControllerFullyVisible) v.hideController() else v.showController() } }
+                    )
+                })
             }
-        }, modifier = Modifier.fillMaxSize())
+            if (ctrl) Row(Modifier.align(Alignment.TopEnd).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OverlayBtn("Bloquear") { locked = true; pv?.hideController() }
+                OverlayBtn("Velocidade ${speed}x") {
+                    speed = speeds[(speeds.indexOf(speed) + 1) % speeds.size]
+                    exo.setPlaybackSpeed(speed)
+                }
+                OverlayBtn("Tela: ${modes[mode].second}") { mode = (mode + 1) % modes.size }
+            }
+        } else {
+            // Bloqueado: o toque não faz nada. Toque na tela para mostrar o botão de desbloquear.
+            Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { showUnlock = true }) }, contentAlignment = Alignment.Center) {
+                if (showUnlock) Button(onClick = { locked = false; showUnlock = false; pv?.showController() }) { Text("Desbloquear") }
+            }
+        }
     }
 }
 
@@ -647,7 +723,7 @@ fun Player(m: Item, store: Store, act: FragmentActivity, dev: Dev?, onBack: () -
     if (dev != null) CastRemote(m, store, dev, onBack, onStop) else LocalPlayer(m, store, act, onBack)
 }
 
-data class Dev(val name: String, val ctl: String)
+data class Dev(val name: String, val ctl: String, val rc: String = "")
 
 fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 fun hms(s: Long): String = "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
@@ -673,16 +749,16 @@ fun didl(title: String, url: String, type: String) =
     "<res protocolInfo=\"http-get:*:$type:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">${esc(url)}</res></item></DIDL-Lite>"
 
 // Controle da TV por UPnP/DLNA (AVTransport), como o BubbleUPnP
-fun dlnaSoap(ctl: String, action: String, args: String): String {
+fun dlnaSoap(ctl: String, action: String, args: String, svc: String = "AVTransport"): String {
     val body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
-        "<s:Body><u:$action xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"><InstanceID>0</InstanceID>$args</u:$action></s:Body></s:Envelope>"
+        "<s:Body><u:$action xmlns:u=\"urn:schemas-upnp-org:service:$svc:1\"><InstanceID>0</InstanceID>$args</u:$action></s:Body></s:Envelope>"
     val cn = URL(ctl).openConnection() as HttpURLConnection
     cn.requestMethod = "POST"
     cn.doOutput = true
     cn.connectTimeout = 5000
     cn.readTimeout = 8000
     cn.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
-    cn.setRequestProperty("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#$action\"")
+    cn.setRequestProperty("SOAPAction", "\"urn:schemas-upnp-org:service:$svc:1#$action\"")
     cn.outputStream.use { it.write(body.toByteArray()) }
     val code = cn.responseCode
     val txt = (if (code in 200..299) cn.inputStream else cn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
@@ -729,7 +805,9 @@ fun discover(c: Context): List<Dev> {
             val name = Regex("<friendlyName>(.*?)</friendlyName>").find(xml)?.groupValues?.get(1) ?: "TV"
             if (ctl != null) {
                 val full = URL(URL(l), ctl).toString()
-                if (out.none { it.ctl == full }) out += Dev(name, full)
+                val rcRel = Regex("<service>.*?RenderingControl.*?<controlURL>(.*?)</controlURL>", RegexOption.DOT_MATCHES_ALL).find(xml)?.groupValues?.get(1)
+                val rc = if (rcRel != null) URL(URL(l), rcRel).toString() else ""
+                if (out.none { it.ctl == full }) out += Dev(name, full, rc)
             }
         }
     }
@@ -768,12 +846,33 @@ fun CastRemote(m: Item, store: Store, dev: Dev, onBack: () -> Unit, onStop: () -
     var pos by remember { mutableStateOf(0L) }
     var dur by remember { mutableStateOf(0L) }
     var isPlay by remember { mutableStateOf(true) }
+    var vol by remember { mutableStateOf(30) }
+    var muted by remember { mutableStateOf(false) }
     BackHandler { onBack() }
 
     fun send(action: String, args: String) {
         scope.launch(Dispatchers.IO) { runCatching { dlnaSoap(dev.ctl, action, args) } }
     }
     fun seek(t: Long) = send("Seek", "<Unit>REL_TIME</Unit><Target>${hms(t)}</Target>")
+    fun setVol(v: Int) {
+        val x = v.coerceIn(0, 100)
+        vol = x
+        if (dev.rc.isNotEmpty()) scope.launch(Dispatchers.IO) {
+            runCatching { dlnaSoap(dev.rc, "SetVolume", "<Channel>Master</Channel><DesiredVolume>$x</DesiredVolume>", "RenderingControl") }
+        }
+    }
+    fun toggleMute() {
+        muted = !muted
+        if (dev.rc.isNotEmpty()) scope.launch(Dispatchers.IO) {
+            runCatching { dlnaSoap(dev.rc, "SetMute", "<Channel>Master</Channel><DesiredMute>${if (muted) 1 else 0}</DesiredMute>", "RenderingControl") }
+        }
+    }
+    LaunchedEffect(dev.rc) {
+        if (dev.rc.isNotEmpty()) {
+            val r = withContext(Dispatchers.IO) { runCatching { dlnaSoap(dev.rc, "GetVolume", "<Channel>Master</Channel>", "RenderingControl") }.getOrNull() }
+            Regex("<CurrentVolume>(\\d+)</CurrentVolume>").find(r ?: "")?.groupValues?.get(1)?.toIntOrNull()?.let { vol = it }
+        }
+    }
 
     LaunchedEffect(m.uri) {
         val u = Uri.parse(m.uri)
@@ -816,6 +915,15 @@ fun CastRemote(m: Item, store: Store, dev: Dev, onBack: () -> Unit, onStop: () -
             }) { Text(if (isPlay) "Pausar" else "Continuar") }
             OutlinedButton(onClick = { seek(pos + 10) }) { Text("+10 s") }
         }
+        if (dev.rc.isNotEmpty()) {
+            Text("Volume da TV: $vol", Modifier.padding(top = 16.dp))
+            Slider(value = vol.toFloat(), onValueChange = { vol = it.toInt() }, onValueChangeFinished = { setVol(vol) }, valueRange = 0f..100f)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { setVol(vol - 5) }) { Text("Volume -") }
+                OutlinedButton(onClick = { toggleMute() }) { Text(if (muted) "Tirar mudo" else "Mudo") }
+                OutlinedButton(onClick = { setVol(vol + 5) }) { Text("Volume +") }
+            }
+        } else Text("Esta TV não permite controlar o volume pelo app.", Modifier.padding(top = 16.dp), style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { Thread { runCatching { dlnaSoap(dev.ctl, "Stop", "") } }.start(); onStop() }) { Text("Parar transmissão") }
         TextButton(onClick = onBack) { Text("Voltar (a transmissão continua)") }
     }
@@ -1098,4 +1206,123 @@ fun tmdbEpisodes(key: String, show: Show, eps: List<Item>): Map<String, String> 
         }
     }
     return out
+}
+
+@Composable
+fun OverlayBtn(t: String, onClick: () -> Unit) {
+    Text(
+        t,
+        Modifier.background(Color(0x99000000), RoundedCornerShape(8.dp)).clickable { onClick() }.padding(horizontal = 12.dp, vertical = 8.dp),
+        color = Color.White
+    )
+}
+
+// ---------- Coleções: Toy Story 1, 2, 3, 4, 5 ----------
+
+data class Grp(val name: String, val movies: List<Pair<Int, Item>>)
+
+fun romanToInt(r: String): Int {
+    val v = mapOf('I' to 1, 'V' to 5, 'X' to 10)
+    var t = 0
+    for (i in r.indices) {
+        val c = v[r[i]] ?: 0
+        val nx = if (i + 1 < r.length) (v[r[i + 1]] ?: 0) else 0
+        t += if (c < nx) -c else c
+    }
+    return t
+}
+
+// "Toy Story 2" vira ("Toy Story", 2); sem número vale 1
+fun movieBase(t: String): Pair<String, Int> {
+    val s = t.trim()
+    val m = Regex("^(.+?)[\\s:._-]+(\\d{1,2}|[IVX]{1,4})$").find(s) ?: return s to 1
+    val n = m.groupValues[2].toIntOrNull() ?: romanToInt(m.groupValues[2])
+    return m.groupValues[1].trim() to n
+}
+
+// Filmes com o mesmo nome base viram uma coleção
+fun groupMovies(movies: List<Item>): List<Grp> {
+    val g = LinkedHashMap<String, MutableList<Pair<Int, Item>>>()
+    val names = HashMap<String, String>()
+    for (x in movies) {
+        val (b, n) = movieBase(x.title)
+        val k = b.lowercase()
+        names.putIfAbsent(k, b)
+        g.getOrPut(k) { ArrayList() }.add(n to x)
+    }
+    return g.map { (k, v) -> Grp(names[k] ?: k, v.sortedBy { it.first }) }
+}
+
+@Composable
+fun GroupScreen(name: String, movies: List<Pair<Int, Item>>, onOpen: (Item) -> Unit, onBack: () -> Unit) {
+    BackHandler { onBack() }
+    Column(Modifier.fillMaxSize().padding(12.dp)) {
+        TextButton(onClick = onBack) { Text("Voltar") }
+        Text(name, style = MaterialTheme.typography.headlineSmall)
+        Text("Escolha o filme", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            movies.forEach { (n, x) -> OutlinedButton(onClick = { onOpen(x) }) { Text("$n") } }
+        }
+        LazyVerticalGrid(
+            GridCells.Fixed(2), modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(movies) { (n, x) ->
+                Column(Modifier.clickable { onOpen(x) }) {
+                    Cover(x.cover, Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(12.dp)), x.uri)
+                    Text("$n. ${x.title}", Modifier.padding(top = 6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+// ---------- Transmissão com a tela apagada ----------
+
+class CastService : Service() {
+    private var wake: PowerManager.WakeLock? = null
+    private var wifi: WifiManager.WifiLock? = null
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+        val ctl = i?.getStringExtra("ctl") ?: ""
+        if (i?.action == "STOP") {
+            if (ctl.isNotEmpty()) Thread { runCatching { dlnaSoap(ctl, "Stop", "") } }.start()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val name = i?.getStringExtra("name") ?: "TV"
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("cast", "Transmissão", NotificationManager.IMPORTANCE_LOW))
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, CastService::class.java).setAction("STOP").putExtra("ctl", ctl),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(this, "cast")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Transmitindo para $name")
+            .setContentText("Você pode apagar a tela do celular.")
+            .setContentIntent(open)
+            .addAction(0, "Parar", stop)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) else startForeground(7, n)
+        if (wake == null) {
+            wake = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "filmes:cast").also { it.acquire() }
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifi = wm.createWifiLock(
+                if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                "filmes:cast"
+            ).also { it.acquire() }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching { wake?.release() }
+        runCatching { wifi?.release() }
+        super.onDestroy()
+    }
 }
