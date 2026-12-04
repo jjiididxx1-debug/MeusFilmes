@@ -92,6 +92,12 @@ import androidx.core.content.ContextCompat
 import androidx.media3.ui.AspectRatioFrameLayout
 import android.content.ContentValues
 import android.provider.MediaStore
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -102,6 +108,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 15", listOf("Pôster em tela cheia, com zoom", "Trailers dos filmes e séries dentro do app"), listOf()),
     Rel("Versão 14", listOf("Grade de filmes com busca e ordenação (A a Z, Z a A, mais recentes, mais antigos)", "Pôsteres com data de estreia no Brasil, para baixar e guardar em Pôsteres salvos"), listOf()),
     Rel("Versão 13", listOf("Player: cadeado que bloqueia o toque, velocidade, formato da tela e toque duplo para voltar ou avançar 10 s", "Transmissão para a TV com a tela do celular apagada", "Volume da TV pelo app", "Filmes em coleção: escolha entre as partes 1, 2, 3, 4 e 5"), listOf()),
     Rel("Versão 12", listOf(), listOf("Aba Descobrir e lista Quero ver")),
@@ -220,6 +227,7 @@ fun App(store: Store, act: FragmentActivity) {
     var castDev by remember { mutableStateOf<Dev?>(null) }
     var groupSel by remember { mutableStateOf<String?>(null) }
     var pstr by remember { mutableStateOf<PosterTarget?>(null) }
+    var trl by remember { mutableStateOf<PosterTarget?>(null) }
     var sortMode by remember { mutableIntStateOf(store.sort) }
     var query by remember { mutableStateOf("") }
     val sortNames = listOf("A a Z", "Z a A", "Mais recentes", "Mais antigos")
@@ -340,6 +348,7 @@ fun App(store: Store, act: FragmentActivity) {
 
     val cur = playing
     val pt = pstr
+    val tr = trl
     val sel = selected
     val sh = shows.find { it.name == showSel }
     val gs = groupSel?.let { k -> groupMovies(lib.filter { it.tab == 0 }).firstOrNull { it.name.lowercase() == k } }
@@ -347,6 +356,7 @@ fun App(store: Store, act: FragmentActivity) {
     when {
         cur != null -> Player(cur, store, act, castDev, { playing = null }, { castDev = null; playing = null })
         pt != null -> PostersScreen(store.tmdb, pt) { pstr = null }
+        tr != null -> TrailersScreen(store.tmdb, tr, act) { trl = null }
         sel != null -> Detail(
             sel,
             onPlay = { playing = sel },
@@ -356,6 +366,7 @@ fun App(store: Store, act: FragmentActivity) {
             onAuto = { autoMovie(sel) },
             castName = castDev?.name,
             onPosters = { pstr = PosterTarget(sel.title, false, "m" + Math.abs(sel.uri.hashCode())) { c -> upd(sel, sel.copy(cover = c)) } },
+            onTrailers = { trl = PosterTarget(sel.title, false, "") { } },
             onCast = { if (castDev == null) { askNotif(); dialog = "cast" } else castDev = null },
             onDel = { saveLib(lib.filter { !(it.uri == sel.uri && it.show == sel.show && it.season == sel.season) }); selected = null },
             onBack = { selected = null }
@@ -381,6 +392,7 @@ fun App(store: Store, act: FragmentActivity) {
             onAuto = { autoShow(sh) },
             onEps = { autoEpisodes(sh) },
             onPosters = { pstr = PosterTarget(sh.name, true, "s" + Math.abs(sh.name.hashCode())) { c -> updShow(sh, sh.copy(cover = c)) } },
+            onTrailers = { trl = PosterTarget(sh.name, true, "") { } },
             onDel = { delShow = sh },
             onBack = { showSel = null }
         )
@@ -505,7 +517,7 @@ fun TextDialog(title: String, initial: String, lines: Int, onDismiss: () -> Unit
 @Composable
 fun ShowScreen(
     sh: Show, eps: List<Item>, onSeason: (String) -> Unit, onAddSeason: () -> Unit, onDelSeason: (String) -> Unit,
-    onCover: () -> Unit, onBio: (String) -> Unit, onAuto: () -> Unit, onEps: () -> Unit, onPosters: () -> Unit, onDel: () -> Unit, onBack: () -> Unit
+    onCover: () -> Unit, onBio: (String) -> Unit, onAuto: () -> Unit, onEps: () -> Unit, onPosters: () -> Unit, onTrailers: () -> Unit, onDel: () -> Unit, onBack: () -> Unit
 ) {
     var edit by remember { mutableStateOf(false) }
     BackHandler { onBack() }
@@ -524,6 +536,7 @@ fun ShowScreen(
                 }
                 OutlinedButton(onClick = onEps, modifier = Modifier.padding(top = 8.dp)) { Text("Sinopses dos episódios") }
                 OutlinedButton(onClick = onPosters, modifier = Modifier.padding(top = 8.dp)) { Text("Pôsteres e estreia") }
+                OutlinedButton(onClick = onTrailers, modifier = Modifier.padding(top = 8.dp)) { Text("Trailers") }
                 Text("Temporadas", Modifier.padding(top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleMedium)
             }
         }
@@ -567,7 +580,7 @@ fun Novidades() {
 }
 
 @Composable
-fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onDel: () -> Unit, onAuto: () -> Unit, castName: String?, onCast: () -> Unit, onPosters: () -> Unit, onBack: () -> Unit) {
+fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, onSave: (Item) -> Unit, onDel: () -> Unit, onAuto: () -> Unit, castName: String?, onCast: () -> Unit, onPosters: () -> Unit, onTrailers: () -> Unit, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var edit by remember { mutableStateOf(false) }
     var view by remember { mutableStateOf(false) }
@@ -585,6 +598,7 @@ fun Detail(m: Item, onPlay: () -> Unit, onCover: () -> Unit, onSub: () -> Unit, 
         }
         if (m.tab == 0) OutlinedButton(onClick = { view = true }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Ver capa") }
         if (m.tab == 0) OutlinedButton(onClick = onPosters, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Pôsteres e estreia no Brasil") }
+        if (m.tab == 0) OutlinedButton(onClick = onTrailers, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Trailers") }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (m.tab == 0) OutlinedButton(onClick = onCover, modifier = Modifier.weight(1f)) { Text("Capa") }
             OutlinedButton(onClick = onSub, modifier = Modifier.weight(1f)) { Text(if (m.sub.isEmpty()) "Legenda" else "Legenda (ok)") }
@@ -955,11 +969,7 @@ fun CastRemote(m: Item, store: Store, dev: Dev, onBack: () -> Unit, onStop: () -
 
 @Composable
 fun CoverViewer(m: Item, onClose: () -> Unit) {
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(Modifier.fillMaxSize().background(Color.Black).clickable { onClose() }) {
-            Cover(m.cover, Modifier.fillMaxSize(), m.uri, true)
-        }
-    }
+    ImageViewer(onClose) { mod -> Cover(m.cover, mod, m.uri, true) }
 }
 
 // Servidor local: a TV busca o vídeo no celular pelo Wi-Fi (com avançar/voltar)
@@ -1443,7 +1453,7 @@ fun saveToGallery(c: Context, f: File): Boolean = runCatching {
 }.getOrDefault(false)
 
 @Composable
-fun UrlThumb(url: String, mod: Modifier) {
+fun UrlThumb(url: String, mod: Modifier, fit: Boolean = false) {
     var bmp by remember(url) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     LaunchedEffect(url) {
         if (url.isNotEmpty()) bmp = withContext(Dispatchers.IO) {
@@ -1451,7 +1461,7 @@ fun UrlThumb(url: String, mod: Modifier) {
         }
     }
     val b = bmp
-    if (b != null) Image(b, null, mod, contentScale = ContentScale.Crop, filterQuality = FilterQuality.High)
+    if (b != null) Image(b, null, mod, contentScale = if (fit) ContentScale.Fit else ContentScale.Crop, filterQuality = FilterQuality.High)
     else Box(mod.background(MaterialTheme.colorScheme.surfaceVariant))
 }
 
@@ -1464,6 +1474,8 @@ fun PostersScreen(key: String, t: PosterTarget, onBack: () -> Unit) {
     var saved by remember { mutableStateOf(savedPosters(ctx, t.fileKey)) }
     var pick by remember { mutableStateOf<Poster?>(null) }
     var pickSaved by remember { mutableStateOf<File?>(null) }
+    var viewUrl by remember { mutableStateOf<String?>(null) }
+    var viewFile by remember { mutableStateOf<File?>(null) }
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
     BackHandler { onBack() }
     LaunchedEffect(key) {
@@ -1501,6 +1513,8 @@ fun PostersScreen(key: String, t: PosterTarget, onBack: () -> Unit) {
             }
         }
     }
+    viewUrl?.let { u -> ImageViewer({ viewUrl = null }) { m -> UrlThumb(u, m, true) } }
+    viewFile?.let { vf -> ImageViewer({ viewFile = null }) { m -> Cover(Uri.fromFile(vf).toString(), m, "", true) } }
     pick?.let { p ->
         AlertDialog(
             onDismissRequest = { pick = null },
@@ -1516,7 +1530,12 @@ fun PostersScreen(key: String, t: PosterTarget, onBack: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { pick = null }) { Text("Cancelar") } },
             title = { Text("Pôster (${langName(p.lang)})") },
-            text = { UrlThumb("https://image.tmdb.org/t/p/w500${p.path}", Modifier.fillMaxWidth().height(360.dp).clip(RoundedCornerShape(12.dp))) }
+            text = {
+                Column {
+                    UrlThumb("https://image.tmdb.org/t/p/w500${p.path}", Modifier.fillMaxWidth().height(340.dp).clip(RoundedCornerShape(12.dp)))
+                    TextButton(onClick = { viewUrl = "https://image.tmdb.org/t/p/w780${p.path}" }) { Text("Ver em tela cheia") }
+                }
+            }
         )
     }
     pickSaved?.let { f ->
@@ -1527,6 +1546,7 @@ fun PostersScreen(key: String, t: PosterTarget, onBack: () -> Unit) {
             text = {
                 Column {
                     Cover(Uri.fromFile(f).toString(), Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(12.dp)))
+                    TextButton(onClick = { viewFile = f }) { Text("Ver em tela cheia") }
                     TextButton(onClick = {
                         val nf = File(ctx.filesDir, "cv_${System.nanoTime()}.jpg")
                         f.copyTo(nf)
@@ -1545,5 +1565,161 @@ fun PostersScreen(key: String, t: PosterTarget, onBack: () -> Unit) {
                 }
             }
         )
+    }
+}
+
+// ---------- Visualizador em tela cheia com zoom (pinça) ----------
+
+@Composable
+fun ImageViewer(onClose: () -> Unit, content: @Composable (Modifier) -> Unit) {
+    var scale by remember { mutableStateOf(1f) }
+    var off by remember { mutableStateOf(Offset.Zero) }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black)
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 5f)
+                        off = if (scale > 1f) off + pan else Offset.Zero
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures(onDoubleTap = { scale = 1f; off = Offset.Zero }, onTap = { onClose() })
+                }
+        ) {
+            content(Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale, translationX = off.x, translationY = off.y))
+        }
+    }
+}
+
+// ---------- Trailers (TMDB + player do YouTube embutido) ----------
+
+data class Vid(val key: String, val name: String, val type: String, val lang: String, val date: String)
+
+fun vidType(t: String) = when (t) {
+    "Trailer" -> "Trailer"
+    "Teaser" -> "Teaser"
+    "Clip" -> "Cena"
+    "Featurette", "Behind the Scenes" -> "Bastidores"
+    "Bloopers" -> "Erros de gravação"
+    else -> t
+}
+
+fun tmdbVideos(key: String, id: Int, tv: Boolean): List<Vid> {
+    val kind = if (tv) "tv" else "movie"
+    val out = ArrayList<Vid>()
+    for (lang in listOf("pt-BR", "en-US")) {
+        val a = runCatching { getJson("https://api.themoviedb.org/3/$kind/$id/videos?api_key=$key&language=$lang").getJSONArray("results") }.getOrNull() ?: continue
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            if (o.optString("site") != "YouTube") continue
+            val k = o.getString("key")
+            if (out.any { it.key == k }) continue
+            out += Vid(k, o.optString("name"), o.optString("type"), lang.take(2), o.optString("published_at"))
+        }
+    }
+    return out.sortedBy { when (it.type) { "Trailer" -> 0; "Teaser" -> 1; else -> 2 } }
+}
+
+fun openYt(c: Context, id: String) {
+    runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$id"))) }
+}
+
+@Composable
+fun TrailersScreen(key: String, t: PosterTarget, act: FragmentActivity, onBack: () -> Unit) {
+    var list by remember { mutableStateOf<List<Vid>>(emptyList()) }
+    var msg by remember { mutableStateOf(if (key.isEmpty()) "Cole a chave do TMDB na aba Ajustes." else "Buscando...") }
+    var playing by remember { mutableStateOf<Vid?>(null) }
+    LaunchedEffect(key) {
+        if (key.isEmpty()) return@LaunchedEffect
+        val r = withContext(Dispatchers.IO) {
+            runCatching {
+                val id = tmdbId(key, t.title, t.tv) ?: error("sem resultado")
+                tmdbVideos(key, id, t.tv)
+            }
+        }
+        r.onSuccess { list = it; msg = if (it.isEmpty()) "Nenhum trailer encontrado para esse título." else "" }
+        r.onFailure { msg = "Não encontrei esse título no TMDB, ou a chave está inválida. Corrija o título em Editar e tente de novo." }
+    }
+    val p = playing
+    if (p != null) TrailerPlayer(p, act) { playing = null }
+    else {
+        BackHandler { onBack() }
+        LazyColumn(contentPadding = PaddingValues(12.dp)) {
+            item {
+                Column {
+                    TextButton(onClick = onBack) { Text("Voltar") }
+                    Text("Trailers: ${t.title}", style = MaterialTheme.typography.headlineSmall)
+                    if (msg.isNotEmpty()) Text(msg, Modifier.padding(vertical = 8.dp))
+                }
+            }
+            items(list) { v ->
+                Row(Modifier.fillMaxWidth().clickable { playing = v }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    UrlThumb("https://img.youtube.com/vi/${v.key}/mqdefault.jpg", Modifier.size(120.dp, 68.dp).clip(RoundedCornerShape(8.dp)))
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(v.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            vidType(v.type) + "  |  " + (if (v.lang == "pt") "Português" else "Inglês") + (if (v.date.length >= 10) "  |  " + brDate(v.date) else ""),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Player do YouTube dentro do app (embed). Alguns vídeos não permitem: use Abrir no YouTube.
+@Composable
+fun TrailerPlayer(v: Vid, act: FragmentActivity, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    var full by remember { mutableStateOf(false) }
+    val web = remember {
+        WebView(ctx).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            webViewClient = WebViewClient()
+            webChromeClient = WebChromeClient()
+            setBackgroundColor(android.graphics.Color.BLACK)
+            val html = "<html><body style='margin:0;background:#000'><iframe width='100%' height='100%' style='border:0' " +
+                "src='https://www.youtube.com/embed/${v.key}?autoplay=1&playsinline=1&rel=0&fs=0' " +
+                "allow='autoplay; encrypted-media' allowfullscreen></iframe></body></html>"
+            loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "utf-8", null)
+        }
+    }
+    BackHandler { if (full) full = false else onBack() }
+    DisposableEffect(full) {
+        if (full) {
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            val c = WindowCompat.getInsetsController(act.window, act.window.decorView)
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            c.hide(WindowInsetsCompat.Type.systemBars())
+            onDispose {
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                c.show(WindowInsetsCompat.Type.systemBars())
+            }
+        } else onDispose { }
+    }
+    DisposableEffect(Unit) {
+        val o = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_STOP) web.onPause() else if (e == Lifecycle.Event.ON_START) web.onResume()
+        }
+        act.lifecycle.addObserver(o)
+        onDispose { act.lifecycle.removeObserver(o); web.loadUrl("about:blank"); web.destroy() }
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (!full) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("Voltar") }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { openYt(ctx, v.key) }) { Text("Abrir no YouTube") }
+        }
+        AndroidView(factory = { web }, modifier = if (full) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+        if (!full) Column(Modifier.padding(16.dp)) {
+            Text(v.name, style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(onClick = { full = true }, modifier = Modifier.padding(top = 12.dp)) { Text("Tela cheia") }
+            Text("Se aparecer erro de vídeo indisponível, o dono bloqueou a reprodução fora do YouTube. Toque em Abrir no YouTube.",
+                Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
