@@ -111,6 +111,8 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 18", listOf("Trailers abrem direto no app do YouTube, com imagem e som"), listOf()),
+    Rel("Versão 17", listOf("Trailers: botão Modo de vídeo (3 modos) para aparelhos em que só o som toca"), listOf()),
     Rel("Versão 16", listOf("Player de trailers refeito: identifica o app para o YouTube e mostra o motivo quando não carrega"), listOf()),
     Rel("Versão 15", listOf("Pôster em tela cheia, com zoom", "Trailers dos filmes e séries dentro do app"), listOf()),
     Rel("Versão 14", listOf("Grade de filmes com busca e ordenação (A a Z, Z a A, mais recentes, mais antigos)", "Pôsteres com data de estreia no Brasil, para baixar e guardar em Pôsteres salvos"), listOf()),
@@ -1626,7 +1628,10 @@ fun tmdbVideos(key: String, id: Int, tv: Boolean): List<Vid> {
 }
 
 fun openYt(c: Context, id: String) {
-    runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$id"))) }
+    val app = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:$id"))
+    val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$id"))
+    runCatching { c.startActivity(app) }.onFailure { runCatching { c.startActivity(web) } }
+}
 }
 
 @Composable
@@ -1634,6 +1639,7 @@ fun TrailersScreen(key: String, t: PosterTarget, act: FragmentActivity, onBack: 
     var list by remember { mutableStateOf<List<Vid>>(emptyList()) }
     var msg by remember { mutableStateOf(if (key.isEmpty()) "Cole a chave do TMDB na aba Ajustes." else "Buscando...") }
     var playing by remember { mutableStateOf<Vid?>(null) }
+    val ctx = LocalContext.current
     LaunchedEffect(key) {
         if (key.isEmpty()) return@LaunchedEffect
         val r = withContext(Dispatchers.IO) {
@@ -1654,11 +1660,12 @@ fun TrailersScreen(key: String, t: PosterTarget, act: FragmentActivity, onBack: 
                 Column {
                     TextButton(onClick = onBack) { Text("Voltar") }
                     Text("Trailers: ${t.title}", style = MaterialTheme.typography.headlineSmall)
+                    Text("Toque em um vídeo para abrir no app do YouTube.", style = MaterialTheme.typography.bodySmall)
                     if (msg.isNotEmpty()) Text(msg, Modifier.padding(vertical = 8.dp))
                 }
             }
             items(list) { v ->
-                Row(Modifier.fillMaxWidth().clickable { playing = v }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().clickable { openYt(ctx, v.key) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     UrlThumb("https://img.youtube.com/vi/${v.key}/mqdefault.jpg", Modifier.size(120.dp, 68.dp).clip(RoundedCornerShape(8.dp)))
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
                         Text(v.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1697,6 +1704,8 @@ fun TrailerPlayer(v: Vid, act: FragmentActivity, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var full by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Carregando o player...") }
+    val prefs = ctx.getSharedPreferences("lib", 0)
+    var mode by remember { mutableIntStateOf(prefs.getInt("ytmode", 0)) }
     val web = remember {
         WebView(ctx).apply {
             settings.javaScriptEnabled = true
@@ -1712,7 +1721,7 @@ fun TrailerPlayer(v: Vid, act: FragmentActivity, onBack: () -> Unit) {
                 @JavascriptInterface fun onReady() { status = "" }
                 @JavascriptInterface fun onError(c: Int) { status = ytErrText(c) }
             }, "Android")
-            setBackgroundColor(android.graphics.Color.BLACK)
+            applyYtMode(this, mode)
             loadDataWithBaseURL("https://com.example.filmes/", ytHtml(v.key), "text/html", "utf-8", null)
         }
     }
@@ -1755,6 +1764,22 @@ fun TrailerPlayer(v: Vid, act: FragmentActivity, onBack: () -> Unit) {
             Text(v.name, style = MaterialTheme.typography.titleMedium)
             if (status.isNotEmpty()) Text(status, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error)
             OutlinedButton(onClick = { full = true }, modifier = Modifier.padding(top = 12.dp)) { Text("Tela cheia") }
+            OutlinedButton(onClick = {
+                mode = (mode + 1) % 3
+                prefs.edit().putInt("ytmode", mode).apply()
+                applyYtMode(web, mode)
+                status = "Carregando o player..."
+                web.loadDataWithBaseURL("https://com.example.filmes/", ytHtml(v.key), "text/html", "utf-8", null)
+            }, modifier = Modifier.padding(top = 8.dp)) { Text("Modo de vídeo: ${mode + 1} de 3") }
+            Text("Se só o som tocar e a imagem ficar preta, toque em Modo de vídeo para trocar. O app lembra o modo que funcionou.",
+                Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+// Modo 1: padrão. Modo 2: renderização por software. Modo 3: identifica o WebView como Chrome comum.
+fun applyYtMode(w: WebView, mode: Int) {
+    w.setLayerType(if (mode == 1) android.view.View.LAYER_TYPE_SOFTWARE else android.view.View.LAYER_TYPE_HARDWARE, null)
+    val ua = android.webkit.WebSettings.getDefaultUserAgent(w.context)
+    w.settings.userAgentString = if (mode == 2) ua.replace("; wv", "").replace(Regex("Version/[0-9.]+ "), "") else ua
 }
