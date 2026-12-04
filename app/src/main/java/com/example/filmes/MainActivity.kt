@@ -92,7 +92,10 @@ import androidx.core.content.ContextCompat
 import androidx.media3.ui.AspectRatioFrameLayout
 import android.content.ContentValues
 import android.provider.MediaStore
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -108,6 +111,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 16", listOf("Player de trailers refeito: identifica o app para o YouTube e mostra o motivo quando não carrega"), listOf()),
     Rel("Versão 15", listOf("Pôster em tela cheia, com zoom", "Trailers dos filmes e séries dentro do app"), listOf()),
     Rel("Versão 14", listOf("Grade de filmes com busca e ordenação (A a Z, Z a A, mais recentes, mais antigos)", "Pôsteres com data de estreia no Brasil, para baixar e guardar em Pôsteres salvos"), listOf()),
     Rel("Versão 13", listOf("Player: cadeado que bloqueia o toque, velocidade, formato da tela e toque duplo para voltar ou avançar 10 s", "Transmissão para a TV com a tela do celular apagada", "Volume da TV pelo app", "Filmes em coleção: escolha entre as partes 1, 2, 3, 4 e 5"), listOf()),
@@ -1669,24 +1673,52 @@ fun TrailersScreen(key: String, t: PosterTarget, act: FragmentActivity, onBack: 
     }
 }
 
-// Player do YouTube dentro do app (embed). Alguns vídeos não permitem: use Abrir no YouTube.
+// Página do player oficial (IFrame API). O endereço base identifica o app para o YouTube (exigência do embed).
+fun ytHtml(key: String): String =
+    "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'>" +
+    "<style>html,body{height:100%;margin:0;background:#000}#p{position:absolute;left:0;top:0;width:100%;height:100%}</style></head>" +
+    "<body><div id='p'></div><script src='https://www.youtube.com/iframe_api'></script><script>" +
+    "function onYouTubeIframeAPIReady(){new YT.Player('p',{videoId:'$key',width:'100%',height:'100%'," +
+    "playerVars:{autoplay:1,playsinline:1,rel:0,fs:0,origin:'https://com.example.filmes'}," +
+    "events:{onReady:function(e){Android.onReady();e.target.playVideo();},onError:function(e){Android.onError(e.data);}}});}" +
+    "</script></body></html>"
+
+fun ytErrText(c: Int): String = when (c) {
+    2 -> "Erro 2: link do vídeo inválido."
+    5 -> "Erro 5: o player do YouTube falhou neste aparelho. Atualize o Android System WebView na Play Store."
+    100 -> "Erro 100: vídeo removido ou privado."
+    101, 150 -> "Erro $c: o dono não permite tocar fora do YouTube."
+    153 -> "Erro 153: o YouTube recusou a identificação do app."
+    else -> "Erro $c no player."
+} + " Toque em Abrir no YouTube."
+
 @Composable
 fun TrailerPlayer(v: Vid, act: FragmentActivity, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var full by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("Carregando o player...") }
     val web = remember {
         WebView(ctx).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                    if (request?.isForMainFrame == true) status = "Erro de rede: ${error?.description}. Confira a internet."
+                }
+            }
             webChromeClient = WebChromeClient()
+            addJavascriptInterface(object {
+                @JavascriptInterface fun onReady() { status = "" }
+                @JavascriptInterface fun onError(c: Int) { status = ytErrText(c) }
+            }, "Android")
             setBackgroundColor(android.graphics.Color.BLACK)
-            val html = "<html><body style='margin:0;background:#000'><iframe width='100%' height='100%' style='border:0' " +
-                "src='https://www.youtube.com/embed/${v.key}?autoplay=1&playsinline=1&rel=0&fs=0' " +
-                "allow='autoplay; encrypted-media' allowfullscreen></iframe></body></html>"
-            loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "utf-8", null)
+            loadDataWithBaseURL("https://com.example.filmes/", ytHtml(v.key), "text/html", "utf-8", null)
         }
+    }
+    LaunchedEffect(Unit) {
+        delay(10000)
+        if (status == "Carregando o player...") status = "Demorando para carregar. Se continuar preto, toque em Abrir no YouTube."
     }
     BackHandler { if (full) full = false else onBack() }
     DisposableEffect(full) {
@@ -1712,14 +1744,17 @@ fun TrailerPlayer(v: Vid, act: FragmentActivity, onBack: () -> Unit) {
         if (!full) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("Voltar") }
             Spacer(Modifier.weight(1f))
+            TextButton(onClick = {
+                status = "Carregando o player..."
+                web.loadDataWithBaseURL("https://com.example.filmes/", ytHtml(v.key), "text/html", "utf-8", null)
+            }) { Text("Recarregar") }
             TextButton(onClick = { openYt(ctx, v.key) }) { Text("Abrir no YouTube") }
         }
         AndroidView(factory = { web }, modifier = if (full) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
         if (!full) Column(Modifier.padding(16.dp)) {
             Text(v.name, style = MaterialTheme.typography.titleMedium)
+            if (status.isNotEmpty()) Text(status, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error)
             OutlinedButton(onClick = { full = true }, modifier = Modifier.padding(top = 12.dp)) { Text("Tela cheia") }
-            Text("Se aparecer erro de vídeo indisponível, o dono bloqueou a reprodução fora do YouTube. Toque em Abrir no YouTube.",
-                Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
