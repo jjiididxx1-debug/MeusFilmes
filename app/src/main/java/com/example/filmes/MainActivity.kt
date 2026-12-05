@@ -111,6 +111,7 @@ data class Rel(val v: String, val entrou: List<String>, val saiu: List<String>)
 
 // Para cada atualização nova, adicione uma entrada NO TOPO desta lista
 val releases = listOf(
+    Rel("Versão 19", listOf("Aba Telegram: escolha filmes e séries do celular e envie para o Telegram (Mensagens Salvas, canal ou grupo seu)"), listOf()),
     Rel("Versão 18", listOf("Trailers abrem direto no app do YouTube, com imagem e som"), listOf()),
     Rel("Versão 17", listOf("Trailers: botão Modo de vídeo (3 modos) para aparelhos em que só o som toca"), listOf()),
     Rel("Versão 16", listOf("Player de trailers refeito: identifica o app para o YouTube e mostra o motivo quando não carrega"), listOf()),
@@ -408,7 +409,7 @@ fun App(store: Store, act: FragmentActivity) {
         }) { pad ->
             Column(Modifier.padding(pad)) {
                 TabRow(selectedTabIndex = tab) {
-                    listOf("Filmes", "Séries", "Ajustes").forEachIndexed { i, n ->
+                    listOf("Filmes", "Séries", "Telegram", "Ajustes").forEachIndexed { i, n ->
                         Tab(selected = tab == i, onClick = { tab = i }, text = { Text(n) })
                     }
                 }
@@ -449,6 +450,7 @@ fun App(store: Store, act: FragmentActivity) {
                             }
                         }
                     }
+                    2 -> TelegramTab(lib, shows)
                     else -> Ajustes(store, { exportPick.launch("meus-filmes-backup.json") }, { importPick.launch(arrayOf("*/*")) }, { autoAll() })
                 }
             }
