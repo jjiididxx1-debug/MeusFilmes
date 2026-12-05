@@ -1632,7 +1632,6 @@ fun openYt(c: Context, id: String) {
     val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$id"))
     runCatching { c.startActivity(app) }.onFailure { runCatching { c.startActivity(web) } }
 }
-}
 
 @Composable
 fun TrailersScreen(key: String, t: PosterTarget, act: FragmentActivity, onBack: () -> Unit) {
